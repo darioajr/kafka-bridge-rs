@@ -1,0 +1,46 @@
+# Build output. Cargo.lock is committed on purpose: this is an application.
+/target/
+**/*.rs.bk
+
+# Benchmark scratch files. The result files bench/results/*.json are committed: docs/results.md is based on them.
+/bench/results/raw/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+
+# Keys, certificates and credentials. lab/certs.sh creates the ones of the lab.
+/lab/certs/
+*.pem
+*.key
+*.crt
+*.csr
+*.srl
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.truststore
+.env
+.env.*
+!.env.example
+kubeconfig
+*.kubeconfig
+
+# Logs, dumps and profiles
+*.log
+core.[0-9]*
+*.profraw
+perf.data*
+flamegraph.svg
+
+# Editors, assistants and operating systems
+.idea/
+*.iml
+.vscode/
+*.swp
+*~
+.claude/settings.local.json
+.DS_Store
+Thumbs.db

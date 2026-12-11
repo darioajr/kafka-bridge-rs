@@ -1,0 +1,29 @@
+# Binary build: oc start-build kafka-bridge-rs --from-dir=. --follow
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: kafka-bridge-rs
+  labels: {app.kubernetes.io/name: kafka-bridge-rs}
+spec:
+  lookupPolicy:
+    local: true
+---
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: kafka-bridge-rs
+  labels: {app.kubernetes.io/name: kafka-bridge-rs}
+spec:
+  source:
+    type: Binary
+  strategy:
+    type: Docker
+    dockerStrategy:
+      dockerfilePath: Containerfile
+  output:
+    to:
+      kind: ImageStreamTag
+      name: kafka-bridge-rs:latest
+  resources:
+    requests: {cpu: "2", memory: 4Gi}
+    limits: {memory: 6Gi}

@@ -1,0 +1,12 @@
+# oc apply -k deploy/openshift -n <project>
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - build.yaml
+  - deployment.yaml
+  - service.yaml
+  - servicemonitor.yaml
+configMapGenerator:
+  - name: kafka-bridge-rs
+    files:
+      - bridge.properties

@@ -1,0 +1,459 @@
+//! Translation of Java client settings and errors to and from librdkafka.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use rdkafka::ClientConfig;
+use rdkafka::client::ClientContext;
+use rdkafka::consumer::ConsumerContext;
+use rdkafka::error::KafkaError;
+use rdkafka::types::RDKafkaErrorCode as Code;
+
+use crate::config::Props;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Producer,
+    Consumer,
+    Admin,
+}
+
+/// Settings with the same name and meaning in both clients.
+const SAME: &[&str] = &[
+    "bootstrap.servers",
+    "client.id",
+    "client.rack",
+    "client.dns.lookup",
+    "group.id",
+    "group.instance.id",
+    "group.protocol",
+    "group.remote.assignor",
+    "session.timeout.ms",
+    "heartbeat.interval.ms",
+    "max.poll.interval.ms",
+    "fetch.min.bytes",
+    "fetch.max.bytes",
+    "max.partition.fetch.bytes",
+    "isolation.level",
+    "check.crcs",
+    "allow.auto.create.topics",
+    "acks",
+    "compression.type",
+    "linger.ms",
+    "batch.size",
+    "delivery.timeout.ms",
+    "enable.idempotence",
+    "retries",
+    "max.in.flight.requests.per.connection",
+    "retry.backoff.ms",
+    "retry.backoff.max.ms",
+    "reconnect.backoff.ms",
+    "reconnect.backoff.max.ms",
+    "connections.max.idle.ms",
+    "metadata.max.age.ms",
+    "sasl.kerberos.service.name",
+    "ssl.cipher.suites",
+    "ssl.key.password",
+];
+
+/// Settings implemented by the bridge itself on top of librdkafka.
+const BRIDGE: &[&str] = &[
+    "enable.auto.commit",
+    "auto.commit.interval.ms",
+    "auto.offset.reset",
+    "max.poll.records",
+    "max.block.ms",
+    "default.api.timeout.ms",
+    "max.request.size",
+    "buffer.memory",
+    "exclude.internal.topics",
+];
+
+/// Builds the librdkafka configuration for one client.
+pub fn client_config(role: Role, props: &Props) -> Result<ClientConfig, String> {
+    let mut c = ClientConfig::new();
+    // Java client defaults that differ from librdkafka's.
+    c.set("socket.nagle.disable", "true").set("log.connection.close", "false").set("metadata.max.age.ms", "300000");
+    c.set("topic.metadata.refresh.interval.ms", props.get("metadata.max.age.ms").map_or("300000", String::as_str));
+    match role {
+        Role::Producer => {
+            let acks = props.get("acks").map(String::as_str);
+            let retries = props.get("retries").map(String::as_str);
+            // Java enables idempotence by default unless a conflicting setting is present.
+            let idempotent = matches!(acks, None | Some("all" | "-1")) && retries != Some("0");
+            c.set("enable.idempotence", idempotent.to_string())
+                .set("partitioner", "murmur2_random")
+                .set("max.in.flight.requests.per.connection", "5")
+                .set("delivery.timeout.ms", "120000")
+                .set(
+                    "queue.buffering.max.kbytes",
+                    (number(props, "buffer.memory", 33_554_432)? / 1024).max(1).to_string(),
+                )
+                // The record size limit is enforced by the bridge, with the Java accounting and message.
+                .set(
+                    "message.max.bytes",
+                    (number(props, "max.request.size", 1_048_576)? + 1024).clamp(1000, 1_000_000_000).to_string(),
+                );
+        }
+        Role::Consumer => {
+            c.set("isolation.level", "read_uncommitted")
+                .set("check.crcs", "true")
+                .set("allow.auto.create.topics", "true")
+                .set("partition.assignment.strategy", "range")
+                // Positions and commits are managed by the bridge (see consumer.rs).
+                .set("enable.auto.commit", "false")
+                .set("enable.auto.offset.store", "false")
+                // Bounds prefetched data per consumer; the librdkafka default is 64 MiB.
+                .set("queued.min.messages", "2000")
+                .set("queued.max.messages.kbytes", "16384")
+                .set("fetch.queue.backoff.ms", "20");
+        }
+        Role::Admin => {
+            c.set("isolation.level", "read_uncommitted").set("allow.auto.create.topics", "false");
+        }
+    }
+
+    for (key, value) in props {
+        let value = value.trim();
+        match key.as_str() {
+            k if k.starts_with("librdkafka.") => {
+                c.set(&k["librdkafka.".len()..], value);
+            }
+            k if BRIDGE.contains(&k) || k.starts_with("ssl.truststore.") || k.starts_with("ssl.keystore.") => {}
+            "security.protocol" => {
+                c.set("security.protocol", value.to_ascii_lowercase());
+            }
+            "sasl.mechanism" => {
+                if !matches!(value, "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512") {
+                    return Err(format!(
+                        "sasl.mechanism {value} is not supported (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512)"
+                    ));
+                }
+                c.set("sasl.mechanisms", value);
+            }
+            "sasl.jaas.config" => {
+                let (user, password) = parse_jaas(value)
+                    .ok_or("sasl.jaas.config: only login modules with username and password are supported")?;
+                c.set("sasl.username", user).set("sasl.password", password);
+            }
+            "ssl.endpoint.identification.algorithm" => {
+                c.set(key, if value.is_empty() { "none" } else { value });
+            }
+            "request.timeout.ms" => {
+                if role == Role::Producer {
+                    c.set("request.timeout.ms", value);
+                } else {
+                    c.set("socket.timeout.ms", value);
+                }
+            }
+            "fetch.max.wait.ms" => {
+                c.set("fetch.wait.max.ms", value);
+            }
+            "send.buffer.bytes" | "receive.buffer.bytes" => {
+                c.set(format!("socket.{key}"), if value == "-1" { "0" } else { value });
+            }
+            "partition.assignment.strategy" => {
+                let names: Vec<&str> = value
+                    .split(',')
+                    .map(str::trim)
+                    .map(|n| match n.rsplit('.').next().unwrap_or(n) {
+                        "RangeAssignor" => "range",
+                        "RoundRobinAssignor" => "roundrobin",
+                        "CooperativeStickyAssignor" => "cooperative-sticky",
+                        _ => n,
+                    })
+                    .collect();
+                // librdkafka cannot mix eager and cooperative assignors; the Java client falls back to the eager ones.
+                let eager: Vec<&str> = names.iter().copied().filter(|n| *n != "cooperative-sticky").collect();
+                c.set(key, if eager.is_empty() { names.join(",") } else { eager.join(",") });
+            }
+            k if SAME.contains(&k) => {
+                c.set(k, value);
+            }
+            other => tracing::warn!("Kafka {role:?} setting '{other}' has no equivalent and is ignored"),
+        }
+    }
+    ssl_stores(&mut c, props)?;
+    if role == Role::Consumer {
+        c.set(
+            "auto.offset.reset",
+            match props.get("auto.offset.reset").map(String::as_str) {
+                Some("earliest") => "earliest",
+                Some("none") => "error",
+                _ => "latest",
+            },
+        );
+    }
+    if c.get("client.id").is_none() {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        let role = format!("{role:?}").to_ascii_lowercase();
+        c.set("client.id", format!("kafka-bridge-{role}-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+    }
+    Ok(c)
+}
+
+fn ssl_stores(c: &mut ClientConfig, props: &Props) -> Result<(), String> {
+    let get = |k: &str| props.get(k).map(String::as_str);
+    if let Some(pem) = get("ssl.truststore.certificates") {
+        c.set("ssl.ca.pem", pem);
+    } else if let Some(path) = get("ssl.truststore.location") {
+        match get("ssl.truststore.type") {
+            Some("PEM") => c.set("ssl.ca.location", path),
+            other => {
+                return Err(format!("ssl.truststore.type {} is not supported, use PEM", other.unwrap_or("JKS")));
+            }
+        };
+    }
+    if let (Some(chain), Some(key)) = (get("ssl.keystore.certificate.chain"), get("ssl.keystore.key")) {
+        c.set("ssl.certificate.pem", chain).set("ssl.key.pem", key);
+    } else if let Some(path) = get("ssl.keystore.location") {
+        match get("ssl.keystore.type") {
+            // A PEM key store holds the private key followed by the certificate chain.
+            Some("PEM") => c.set("ssl.certificate.location", path).set("ssl.key.location", path),
+            Some("PKCS12") => c
+                .set("ssl.keystore.location", path)
+                .set("ssl.keystore.password", get("ssl.keystore.password").unwrap_or_default()),
+            other => {
+                return Err(format!(
+                    "ssl.keystore.type {} is not supported, use PEM or PKCS12",
+                    other.unwrap_or("JKS")
+                ));
+            }
+        };
+    }
+    Ok(())
+}
+
+pub fn number(props: &Props, key: &str, default: i64) -> Result<i64, String> {
+    props.get(key).map_or(Ok(default), |v| v.trim().parse().map_err(|_| format!("{key}: '{v}' is not a number")))
+}
+
+pub fn millis(props: &Props, key: &str, default: i64) -> Result<Duration, String> {
+    number(props, key, default).map(|n| Duration::from_millis(n.max(0) as u64))
+}
+
+/// Extracts `username` and `password` from a JAAS login module line.
+fn parse_jaas(jaas: &str) -> Option<(String, String)> {
+    let option = |name: &str| {
+        let start = jaas.match_indices(name).map(|(i, _)| i).find(|i| {
+            *i > 0 && jaas[..*i].ends_with(char::is_whitespace) && jaas[i + name.len()..].trim_start().starts_with('=')
+        })?;
+        let rest = jaas[start + name.len()..].trim_start()[1..].trim_start();
+        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''));
+        let mut out = String::new();
+        let mut chars = rest.chars().skip(usize::from(quote.is_some()));
+        while let Some(c) = chars.next() {
+            match (c, quote) {
+                ('\\', Some(_)) => out.extend(chars.next()),
+                (c, Some(q)) if c == q => return Some(out),
+                (c, None) if c.is_whitespace() || c == ';' => return Some(out),
+                (c, _) => out.push(c),
+            }
+        }
+        quote.is_none().then_some(out)
+    };
+    Some((option("username")?, option("password")?))
+}
+
+/// Topics the Java client reports as internal.
+pub fn is_internal_topic(name: &str) -> bool {
+    matches!(name, "__consumer_offsets" | "__transaction_state" | "__share_group_state")
+}
+
+/// Java exception class and message for a broker error, for the API answers that expose them.
+pub fn java_error(code: Code) -> (&'static str, String) {
+    let (class, message) = match code {
+        Code::UnknownTopicOrPartition | Code::UnknownTopic | Code::UnknownPartition => {
+            ("UnknownTopicOrPartitionException", "This server does not host this topic-partition.")
+        }
+        Code::InvalidTopic => {
+            ("InvalidTopicException", "The request attempted to perform an operation on an invalid topic.")
+        }
+        Code::MessageSizeTooLarge => (
+            "RecordTooLargeException",
+            "The request included a message larger than the max message size the server will accept.",
+        ),
+        Code::NotEnoughReplicas => (
+            "NotEnoughReplicasException",
+            "Messages are rejected since there are fewer in-sync replicas than required.",
+        ),
+        Code::NotEnoughReplicasAfterAppend => (
+            "NotEnoughReplicasAfterAppendException",
+            "Messages are written to the log, but to fewer in-sync replicas than required.",
+        ),
+        Code::InvalidTimestamp => {
+            ("InvalidTimestampException", "The timestamp of the message is out of acceptable range.")
+        }
+        Code::TopicAuthorizationFailed => ("TopicAuthorizationException", "Topic authorization failed."),
+        Code::GroupAuthorizationFailed => ("GroupAuthorizationException", "Group authorization failed."),
+        Code::ClusterAuthorizationFailed => ("ClusterAuthorizationException", "Cluster authorization failed."),
+        Code::PolicyViolation => {
+            ("PolicyViolationException", "Request parameters do not satisfy the configured policy.")
+        }
+        Code::OperationTimedOut | Code::RequestTimedOut | Code::MessageTimedOut => {
+            ("TimeoutException", "The request timed out.")
+        }
+        Code::UnknownMemberId | Code::IllegalGeneration | Code::RebalanceInProgress => (
+            "CommitFailedException",
+            "Offset commit cannot be completed since the consumer is not part of an active group for auto partition \
+             assignment; it is likely that the consumer was kicked out of the group.",
+        ),
+        other => return ("KafkaException", other.to_string()),
+    };
+    (class, message.to_owned())
+}
+
+/// Why the brokers refuse a client. The Java client throws these errors from the operation in progress; librdkafka
+/// reports them as events, keeps trying and lets operations run into their timeout.
+#[derive(Default)]
+pub struct Refusal(Mutex<Option<(&'static str, String)>>);
+
+impl Refusal {
+    pub fn observe(&self, error: &KafkaError, reason: &str) {
+        tracing::error!("Kafka client: {error}: {reason}");
+        let found = match error.rdkafka_error_code() {
+            Some(Code::Authentication | Code::SaslAuthenticationFailed) => {
+                ("SaslAuthenticationException", authentication_message(reason).to_owned())
+            }
+            Some(Code::SSL) if reason.contains("handshake failed") => {
+                ("SslAuthenticationException", "SSL handshake failed".to_owned())
+            }
+            _ => return,
+        };
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+    }
+
+    pub fn clear(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Message of the Java exception.
+    pub fn message(&self) -> Option<String> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|(_, m)| m.clone())
+    }
+
+    /// Text of the Java exception, with its class.
+    pub fn exception(&self) -> Option<String> {
+        let refusal = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        refusal.as_ref().map(|(class, m)| format!("org.apache.kafka.common.errors.{class}: {m}"))
+    }
+
+    /// Repeats a request in growing slices of `timeout`, to notice a refusal while the request is waiting. A refusal
+    /// remembered from earlier ends the wait only after a new attempt failed, so that clients recover.
+    pub fn watch<T>(
+        &self,
+        timeout: Duration,
+        mut request: impl FnMut(Duration) -> Result<T, KafkaError>,
+    ) -> Result<T, KafkaError> {
+        let deadline = Instant::now() + timeout;
+        let mut slice = Duration::from_millis(500);
+        loop {
+            let started = Instant::now();
+            let left = deadline.saturating_duration_since(started);
+            match request(slice.min(left).max(Duration::from_millis(1))) {
+                Ok(v) => {
+                    self.clear();
+                    return Ok(v);
+                }
+                Err(e) => {
+                    let waiting = matches!(
+                        e.rdkafka_error_code(),
+                        Some(
+                            Code::OperationTimedOut
+                                | Code::BrokerTransportFailure
+                                | Code::AllBrokersDown
+                                | Code::WaitingForCoordinator
+                                | Code::SSL
+                                | Code::Authentication
+                        )
+                    );
+                    if !waiting || self.message().is_some() || Instant::now() >= deadline {
+                        return Err(e);
+                    }
+                    std::thread::sleep(Duration::from_millis(50).saturating_sub(started.elapsed()));
+                }
+            }
+            slice *= 2;
+        }
+    }
+}
+
+impl ClientContext for Refusal {
+    fn error(&self, error: KafkaError, reason: &str) {
+        self.observe(&error, reason);
+    }
+}
+
+impl ConsumerContext for Refusal {}
+
+/// The explanation sent by the broker, without what librdkafka adds around it.
+fn authentication_message(reason: &str) -> &str {
+    let start = reason.find("Authentication failed").unwrap_or(0);
+    let message = &reason[start..];
+    message.split(" (after ").next().unwrap_or(message)
+}
+
+pub fn java_error_with_class(code: Code) -> String {
+    let (class, message) = java_error(code);
+    format!("org.apache.kafka.common.errors.{class}: {message}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn props(items: &[(&str, &str)]) -> Props {
+        items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn jaas() {
+        let line = r#"org.apache.kafka.common.security.scram.ScramLoginModule required username="my-user" password="p\"a;s s";"#;
+        assert_eq!(parse_jaas(line), Some(("my-user".into(), "p\"a;s s".into())));
+        assert_eq!(parse_jaas("x required password=b username=a;"), Some(("a".into(), "b".into())));
+        assert_eq!(parse_jaas("org.x.OAuthBearerLoginModule required oauth.client.id=\"a\";"), None);
+    }
+
+    #[test]
+    fn refusal_message() {
+        let reason = "sasl_ssl://kafka:9094/bootstrap: SASL authentication error: Authentication failed during \
+                      authentication due to invalid credentials with SASL mechanism PLAIN (after 5ms in state AUTH_REQ)";
+        let expected =
+            "Authentication failed during authentication due to invalid credentials with SASL mechanism PLAIN";
+        assert_eq!(authentication_message(reason), expected);
+        assert_eq!(authentication_message("other"), "other");
+    }
+
+    #[test]
+    fn idempotence_follows_java_defaults() {
+        let idempotent = |p: &[(&str, &str)]| {
+            client_config(Role::Producer, &props(p)).unwrap().get("enable.idempotence").unwrap().to_owned()
+        };
+        assert_eq!(idempotent(&[]), "true");
+        assert_eq!(idempotent(&[("acks", "1")]), "false");
+        assert_eq!(idempotent(&[("retries", "0")]), "false");
+        assert_eq!(idempotent(&[("enable.idempotence", "false")]), "false");
+    }
+
+    #[test]
+    fn security() {
+        let c = client_config(
+            Role::Admin,
+            &props(&[
+                ("security.protocol", "SASL_SSL"),
+                ("sasl.mechanism", "SCRAM-SHA-512"),
+                ("sasl.jaas.config", "m required username=\"u\" password=\"p\";"),
+                ("ssl.truststore.certificates", "CA"),
+                ("ssl.endpoint.identification.algorithm", ""),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(c.get("security.protocol"), Some("sasl_ssl"));
+        assert_eq!(c.get("sasl.username"), Some("u"));
+        assert_eq!(c.get("ssl.ca.pem"), Some("CA"));
+        assert_eq!(c.get("ssl.endpoint.identification.algorithm"), Some("none"));
+        assert!(client_config(Role::Admin, &props(&[("sasl.mechanism", "OAUTHBEARER")])).is_err());
+        assert!(client_config(Role::Admin, &props(&[("ssl.truststore.location", "/x.jks")])).is_err());
+    }
+}

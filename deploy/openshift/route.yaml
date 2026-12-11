@@ -1,0 +1,13 @@
+# The bridge does not authenticate its HTTP clients, like the Java bridge. Put a gateway in front of it before
+# exposing it outside of the cluster network, and then add this file to kustomization.yaml.
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: kafka-bridge-rs
+  labels: {app.kubernetes.io/name: kafka-bridge-rs}
+  annotations:
+    haproxy.router.openshift.io/timeout: 60s
+spec:
+  to: {kind: Service, name: kafka-bridge-rs}
+  port: {targetPort: rest-api}
+  tls: {termination: edge, insecureEdgeTerminationPolicy: Redirect}

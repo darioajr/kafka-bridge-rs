@@ -1,0 +1,11 @@
+kafka-bridge-rs
+Copyright 2026 Dario Alves Junior
+
+Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
+This product includes material from the Strimzi Kafka Bridge
+(https://github.com/strimzi/strimzi-kafka-bridge), Copyright Strimzi authors,
+licensed under the Apache License, Version 2.0:
+
+  - resources/openapi.json, an unmodified copy of
+    src/main/resources/openapi.json from release 1.3.0

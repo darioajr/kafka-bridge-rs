@@ -1,0 +1,75 @@
+# Compatibility with Strimzi Kafka Bridge 1.3.0
+
+The reference is the image `quay.io/strimzi/kafka-bridge:1.3.0`, treated as a black box and started with the same
+configuration file as the Rust bridge. Each bridge has its own network and broker (Apache Kafka 4.1.0).
+
+## What is checked
+
+| Suite | Checks | Identical | Accepted | Unexplained |
+|---|---:|---:|---:|---:|
+| `conformance/run.py` | 349 | 343 | 6 | 0 |
+| `conformance/variants.py` | 82 | 81 | 1 | 0 |
+
+A check compares status code, content type and body byte for byte. Only UUIDs, the current time and the order of
+lists that Java returns in hash order are normalized. Side effects (records with partition, offset, headers and
+timestamp, committed offsets, group state, topics) are read with Kafka's command line tools, not through the bridge.
+
+- **`run.py`**: routing, OpenAPI document, topic administration, request validation with all error texts, JSON, text
+  and binary records, polling, limits, commits, automatic commits, seeks, subscriptions and patterns, rebalances,
+  `Forwarded` and `X-Forwarded-*` headers. It gives the same result with `bridge.producer.mode=per-connection`.
+- **`variants.py`**: CORS, disabled producer or consumer, idle consumer timeout, HTTPS with TLS 1.2 and 1.3, HTTP/2,
+  Kafka over TLS with SCRAM-SHA-512, SCRAM-SHA-256, PLAIN and client certificates, wrong password, denied topics and
+  groups, and SIGTERM with a request in progress.
+
+With tracing on, both bridges produce spans with the same names, kinds and parents, and add `traceparent` to records. That was
+compared by hand. The only attribute missing in Rust is `messaging.client_id`.
+
+## Accepted differences
+
+| Case | Java | Rust |
+|---|---|---|
+| `GET /` | Its version | Its own version |
+| Produce or seek with `{}` as body | 422 or 500 with the text of a `NullPointerException` | Same status, readable message |
+| Commit of a negative offset, seek without partition number | 500, plain text | 500, JSON error like all others |
+| Record with `"timestamp": 0` | Stored as 0 | Stored as the current time, because librdkafka reads 0 as "not set" |
+| Exit code after SIGTERM | 143 | 0 |
+
+## Not supported
+
+The bridge refuses to start with these settings, rather than ignoring them, except where noted:
+
+- `OAUTHBEARER` and Kerberos login for Kafka. Only PLAIN and SCRAM are accepted.
+- JKS stores and PKCS#12 truststores. PEM files and PKCS#12 keystores work.
+- `http.ssl.enabled.cipher.suites` and `http.ssl.named.groups`.
+- Kafka config providers other than environment, file and directory.
+- `auto.offset.reset=by_duration:…`: creating the consumer fails with 422.
+- Kafka client settings without a librdkafka equivalent are ignored with a warning in the log.
+
+Other limits:
+
+- JSON may be nested 128 levels deep.
+- Metrics have the names of the Java bridge where the quantity is the same, but Kafka client metrics (`kafka_*`) do
+  not exist, and response times are a histogram instead of a summary.
+
+## Deliberate design differences
+
+- **Producer.** Java creates one Kafka producer per HTTP connection. Rust shares one between all connections, which
+  saves memory and batches better. Records sent one after the other on one connection stay ordered in both. Set
+  `bridge.producer.mode=per-connection` for the Java design.
+- **Metric labels.** Java uses the raw path, so every consumer adds time series. Rust uses the route template, such
+  as `/consumers/{groupid}/instances/{name}/records`.
+
+## Found in the Java bridge
+
+These were seen while building the suites, and have not been reported upstream:
+
+1. After a 404 for an unknown topic the bridge closes the producer of that connection. A produce request sent
+   immediately afterwards on the same connection is never answered (3 of 3 attempts). It works after a pause of one
+   second. The suites open a new connection at that point.
+2. With `http.cors.enabled=true` and the default `http.cors.allowedOrigins=*`, the process runs but never becomes
+   ready. Probably `*` is compiled as a regular expression, which it is not; this cause is inferred. Rust reads `*` as
+   "any origin".
+3. `Content-Type: application/vnd.kafka.json.v2+json; charset=utf-8` passes validation and then fails with 500. Rust
+   does the same, for compatibility.
+4. A commit on a denied topic by a group member answers with either an authorization or a group membership error,
+   depending on timing.

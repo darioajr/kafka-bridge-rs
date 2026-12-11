@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Differential checks that need another bridge configuration: CORS, disabled parts, consumer timeout, HTTPS,
+Kafka authentication and authorization, and shutdown.
+
+Needs both stacks started with a secured broker:
+  lab/certs.sh; for i in java rust; do lab/stack.sh down $i; KAFKA_SECURE=1 lab/stack.sh up $i; done
+
+  conformance/variants.py [variant...]      run all or the given variants and compare
+"""
+import http.client, json, os, pathlib, re, ssl, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor
+
+from run import BIN, JSON, TARGETS, TEXT, V2, Runner
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BASE = (ROOT / "lab/config/bridge.properties").read_text()
+WORK = ROOT / "target/variants"
+CORS_HEADERS = ("access-control-allow-origin", "access-control-allow-methods", "access-control-allow-headers",
+                "access-control-allow-credentials", "access-control-expose-headers", "access-control-max-age")
+JAAS = "org.apache.kafka.common.security"
+SASL = {"kafka.bootstrap.servers": "kafka:9094", "kafka.security.protocol": "SASL_SSL",
+        "kafka.ssl.truststore.type": "PEM", "kafka.ssl.truststore.location": "/certs/ca.crt"}
+
+
+def sasl(mechanism, password="bridge-secret"):
+    module = "plain.PlainLoginModule" if mechanism == "PLAIN" else "scram.ScramLoginModule"
+    return {**SASL, "kafka.sasl.mechanism": mechanism,
+            "kafka.sasl.jaas.config": f'{JAAS}.{module} required username="bridge" password="{password}";'}
+
+
+HTTPS = {"http.ssl.enable": "true", "http.ssl.certificate.location": "/certs/bridge.crt",
+         "http.ssl.key.location": "/certs/bridge.key"}
+
+
+class Variant(Runner):
+    def record(self, case, value):
+        methods = "header access-control-allow-methods"
+        if value.get(methods):  # hash order in Java
+            value[methods] = ",".join(sorted(value[methods].split(",")))
+        super().record(case, value)
+
+    def start(self, props, wait_ready=True):
+        """(Re)starts the bridge with the shared configuration plus `props`."""
+        WORK.mkdir(parents=True, exist_ok=True)
+        path = WORK / f"{self.name}.properties"
+        path.write_text(BASE + "\n" + "\n".join(f"{k}={v}" for k, v in props.items()) + "\n")
+        p = subprocess.run([ROOT / "lab/stack.sh", "bridge", self.name, path], capture_output=True, text=True)
+        if wait_ready and p.returncode:
+            raise RuntimeError(f"{self.name} did not start:\n{p.stderr}")
+        self.fresh()
+        return p.returncode == 0
+
+    def secure_setup(self):
+        for m in ("SCRAM-SHA-512", "SCRAM-SHA-256"):
+            self.cli("kafka-configs.sh", "--alter", "--add-config", f"{m}=[password=bridge-secret]",
+                     "--entity-type", "users", "--entity-name", "bridge")
+        for principal in ("User:bridge", "User:CN=client"):
+            self.cli("kafka-acls.sh", "--add", "--allow-principal", principal, "--operation", "All",
+                     "--resource-pattern-type", "prefixed", "--topic", "cf-", "--group", "ok-")
+        self.create_topic("acl", 1)
+        out = self.cli("kafka-topics.sh", "--create", "--topic", f"denied-{self.run}", "--partitions", "1")
+        assert "Created topic" in out, out
+
+    # -- variants ------------------------------------------------------------------------------------------
+    def v_cors(self):
+        self.start({"http.cors.enabled": "true", "http.cors.allowedOrigins": r"https://.*\\.ok\\.example",
+                    "http.cors.allowedMethods": "GET,POST"})
+        pre = {"Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "content-type"}
+        for case, origin in (("allowed", "https://a.ok.example"), ("denied", "https://evil.example")):
+            o = {"Origin": origin}
+            self.http(f"cors.preflight-{case}", "OPTIONS", "/topics/x", headers={**o, **pre}, show_headers=CORS_HEADERS)
+            self.http(f"cors.get-{case}", "GET", "/topics/missing-topic", headers=o, show_headers=CORS_HEADERS)
+        ok = {"Origin": "https://a.ok.example"}
+        self.http("cors.preflight-method", "OPTIONS", "/topics/x", headers={**ok, "Access-Control-Request-Method": "DELETE"},
+                  show_headers=CORS_HEADERS)
+        self.http("cors.no-origin", "GET", "/topics/missing-topic", show_headers=CORS_HEADERS)
+
+    def v_disabled(self):
+        self.start({"http.producer.enabled": "false"})
+        self.http("disabled.producer", "POST", "/topics/x", {"records": [{"value": "a"}]}, TEXT)
+        self.http("disabled.producer-partition", "POST", "/topics/x/partitions/0", {"records": [{"value": "a"}]}, TEXT)
+        self.start({"http.consumer.enabled": "false"})
+        self.http("disabled.consumer", "POST", "/consumers/g", {"name": "c"}, V2)
+        self.http("disabled.consumer-poll", "GET", "/consumers/g/instances/c/records", headers={"Accept": JSON})
+
+    def v_inactivity(self):
+        self.start({"http.timeoutSeconds": "3"})
+        self.create_topic("idle", 1)
+        base = self.consumer("idle.create", f"idle-{self.run}", "c", "text")
+        self.http("idle.subscribe", "POST", base + "/subscription", {"topics": [self.topic("idle")]}, V2)
+        for _ in range(8):  # kept alive by use
+            self.raw("GET", base + "/records?timeout=500", headers={"Accept": TEXT})
+            time.sleep(0.5)
+        self.http("idle.still-there", "GET", base + "/subscription")
+        time.sleep(8)
+        self.http("idle.gone", "GET", base + "/subscription")
+        self.group_gone("idle.gone.side-effect", f"idle-{self.run}")
+
+    def v_https(self):
+        self.create_topic("https", 1)
+        for case, extra in (("default", {}), ("tls13-only", {"http.ssl.enabled.protocols": "TLSv1.3"})):
+            self.start({**HTTPS, **extra})
+            for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+                ctx = ssl.create_default_context(cafile=ROOT / "lab/certs/ca.crt")
+                ctx.minimum_version = ctx.maximum_version = version
+                ctx.set_alpn_protocols(["h2", "http/1.1"])
+                name = f"https.{case}.{version.name}"
+                self.conn = http.client.HTTPSConnection("localhost", self.t["api"], timeout=30, context=ctx)
+                try:
+                    self.conn.connect()
+                    self.record(name + ".handshake", {"alpn": self.conn.sock.selected_alpn_protocol()})
+                except (ssl.SSLError, ConnectionError) as e:
+                    self.record(name + ".handshake", {"refused": True})
+                    continue
+                ctx.set_alpn_protocols(["http/1.1"])
+                self.conn = http.client.HTTPSConnection("localhost", self.t["api"], timeout=30, context=ctx)
+                self.http(name + ".produce", "POST", f"/topics/{self.topic('https')}", {"records": [{"value": "a"}]}, TEXT)
+                self.http(name + ".consumer", "POST", "/consumers/g", {"name": name}, V2)
+                self.http(name + ".delete", "DELETE", f"/consumers/g/instances/{name}")
+            p = subprocess.run(["curl", "-s", "--http2", "--cacert", ROOT / "lab/certs/ca.crt", "-w", "%{http_version} %{http_code}",
+                                f"https://localhost:{self.t['api']}/topics/missing-topic"], capture_output=True, text=True)
+            self.record(f"https.{case}.http2", {"answer": p.stdout})
+            # Plain HTTP on the TLS port.
+            plain = http.client.HTTPConnection("localhost", self.t["api"], timeout=5)
+            try:
+                plain.request("GET", "/topics")
+                self.record(f"https.{case}.plain-http", {"status": plain.getresponse().status})
+            except (OSError, http.client.HTTPException):
+                self.record(f"https.{case}.plain-http", {"refused": True})
+
+    def round_trip(self, case):
+        t, g = self.topic("acl"), f"ok-{self.run}-{case}"
+        self.http(f"{case}.produce", "POST", f"/topics/{t}", {"records": [{"value": case}]}, TEXT,
+                  body_mask=lambda b: re.sub(r'"offset":\d+', '"offset":<n>', b))
+        base = self.consumer(f"{case}.create", g, "c", "text", **{"enable.auto.commit": False})
+        self.http(f"{case}.subscribe", "POST", base + "/subscription", {"topics": [t]}, V2)
+        got = []
+        for _ in range(40):
+            r, data = self.raw("GET", base + "/records?timeout=500", headers={"Accept": TEXT})
+            if r.status != 200 or data != b"[]":
+                got = [m["value"] for m in json.loads(data)] if r.status == 200 else data.decode()
+                break
+        self.record(f"{case}.poll", {"has own record": case in got, "error": got if isinstance(got, str) else None})
+        self.http(f"{case}.commit", "POST", base + "/offsets")
+        self.http(f"{case}.delete", "DELETE", base)
+
+    def v_auth(self):
+        self.secure_setup()
+        for case, props in (("scram512", sasl("SCRAM-SHA-512")), ("scram256", sasl("SCRAM-SHA-256")), ("plain", sasl("PLAIN")),
+                            ("mtls", {**SASL, "kafka.bootstrap.servers": "kafka:9095", "kafka.security.protocol": "SSL",
+                                      "kafka.ssl.keystore.type": "PEM", "kafka.ssl.keystore.location": "/certs/client.pem"})):
+            self.start(props)
+            self.round_trip(case)
+
+    def v_acl(self):
+        self.secure_setup()
+        self.start(sasl("SCRAM-SHA-512"))
+        d = f"denied-{self.run}"
+        run = lambda b: b
+        self.http("acl.list", "GET", "/topics", body_mask=lambda b: json.dumps("denied-" in b))
+        self.http("acl.produce-denied", "POST", f"/topics/{d}", {"records": [{"value": "a"}]}, TEXT)
+        self.fresh(); time.sleep(1)
+        self.http("acl.produce-denied-async", "POST", f"/topics/{d}?async=true", {"records": [{"value": "a"}]}, TEXT)
+        self.fresh(); time.sleep(1)
+        self.http("acl.get-denied", "GET", f"/topics/{d}")
+        self.http("acl.partitions-denied", "GET", f"/topics/{d}/partitions")
+        self.http("acl.offsets-denied", "GET", f"/topics/{d}/partitions/0/offsets")
+        self.http("acl.create-denied", "POST", "/admin/topics", {"topic_name": "denied-new"}, JSON)
+        base = self.consumer("acl.topic.create", f"ok-{self.run}-acl", "c", "text")
+        self.http("acl.topic.subscribe", "POST", base + "/subscription", {"topics": [d]}, V2)
+        for i in range(10):
+            r, data = self.raw("GET", base + "/records?timeout=1000", headers={"Accept": TEXT})
+            if r.status != 200:
+                break
+        self.record("acl.topic.poll", {"status": r.status, "body": data.decode()})
+        self.http("acl.topic.delete", "DELETE", base)
+        # Not a member of the group: with a subscription Java answers this or "not part of an active group" by chance.
+        base = self.consumer("acl.commit.create", f"ok-{self.run}-commit", "c", "text")
+        self.http("acl.commit", "POST", base + "/offsets", {"offsets": [{"topic": d, "partition": 0, "offset": 0}]}, V2)
+        self.http("acl.commit.delete", "DELETE", base)
+        base = self.consumer("acl.group.create", f"no-{self.run}", "c", "text")
+        self.http("acl.group.subscribe", "POST", base + "/subscription", {"topics": [self.topic("acl")]}, V2)
+        for i in range(10):
+            r, data = self.raw("GET", base + "/records?timeout=1000", headers={"Accept": TEXT})
+            if r.status != 200:
+                break
+        self.record("acl.group.poll", {"status": r.status, "body": data.decode()})
+        self.http("acl.group.commit", "POST", base + "/offsets", {"offsets": [{"topic": self.topic("acl"), "partition": 0, "offset": 0}]}, V2)
+        self.http("acl.group.delete", "DELETE", base)
+        self.dump_count("acl.side-effect", d)
+
+    def dump_count(self, case, topic):
+        out = self.cli("kafka-get-offsets.sh", "--topic", topic)
+        self.record(case, {"offsets": out.strip()})
+
+    def v_badpassword(self):
+        ready = self.start(sasl("SCRAM-SHA-512", "wrong"), wait_ready=False)
+        self.record("badpassword.ready", {"ready": ready})
+        self.http("badpassword.produce", "POST", "/topics/x", {"records": [{"value": "a"}]}, TEXT)
+        self.fresh()
+        self.http("badpassword.list", "GET", "/topics")
+        self.http("badpassword.get", "GET", "/topics/x")
+        base = self.consumer("badpassword.create", "ok-bad", "c", "text")
+        self.http("badpassword.subscribe", "POST", base + "/subscription", {"topics": ["x"]}, V2)
+        for i in range(5):
+            r, data = self.raw("GET", base + "/records?timeout=1000", headers={"Accept": TEXT})
+            if r.status != 200:
+                break
+        self.record("badpassword.poll", {"status": r.status, "body": data.decode()})
+        self.http("badpassword.delete", "DELETE", base)
+
+    def v_shutdown(self):
+        """SIGTERM while a poll is waiting: is it answered, and are positions of auto-committing consumers kept?"""
+        self.start({})
+        self.create_topic("stop", 1)
+        t, g = self.topic("stop"), f"stop-{self.run}"
+        self.http("shutdown.seed", "POST", f"/topics/{t}", {"records": [{"value": "a"}, {"value": "b"}]}, TEXT)
+        base = self.consumer("shutdown.create", g, "c", "text")
+        self.http("shutdown.subscribe", "POST", base + "/subscription", {"topics": [t]}, V2)
+        self.drain("shutdown.records", base, TEXT, 2)
+        threading.Timer(0.5, lambda: subprocess.run(["podman", "stop", "-t", "30", f"kbrs-bridge-{self.name}"], capture_output=True)).start()
+        t0 = time.time()
+        try:
+            r, data = self.raw("GET", base + "/records?timeout=3000", headers={"Accept": TEXT})
+            answer = {"status": r.status}
+        except (OSError, http.client.HTTPException):
+            answer = {"dropped": True}
+        self.record("shutdown.in-flight-poll", answer)
+        subprocess.run(["podman", "wait", f"kbrs-bridge-{self.name}"], capture_output=True)
+        code = subprocess.run(["podman", "inspect", "-f", "{{.State.ExitCode}}", f"kbrs-bridge-{self.name}"], capture_output=True, text=True)
+        self.record("shutdown.exit", {"code": code.stdout.strip()})
+        print(f"{self.name}: stopped {time.time() - t0 - 0.5:.1f}s after SIGTERM", file=sys.stderr)
+        self.committed("shutdown.committed.side-effect", g)
+
+
+def run(name, variants, run_id):
+    v = Variant(name, run_id)
+    for x in variants:
+        v.t0 = time.time()
+        getattr(v, "v_" + x)()
+        v.run = run_id + x[:2]  # topics of the next variant
+    v.start({})
+    return v.results
+
+
+def main():
+    every = [m[2:] for m in dir(Variant) if m.startswith("v_")]
+    variants = sys.argv[1:] or every
+    from expected import ACCEPTED
+    run_id = format(int(time.time()), "x")
+    with ThreadPoolExecutor() as pool:
+        java, rust = pool.map(lambda n: run(n, variants, run_id), ("java", "rust"))
+    WORK.joinpath("results.json").write_text(json.dumps({"java": java, "rust": rust}, indent=1))
+    counts = {"identical": 0, "accepted": 0, "unexplained": 0}
+    for case, j in java.items():
+        r = rust.get(case)
+        if j == r:
+            counts["identical"] += 1
+        elif case in ACCEPTED:
+            counts["accepted"] += 1
+            print(f"ACCEPT  {case}: {ACCEPTED[case]}")
+        else:
+            counts["unexplained"] += 1
+            print(f"DIFF    {case}\n     java: {json.dumps(j)[:700]}\n     rust: {json.dumps(r)[:700]}")
+    print("\n" + ", ".join(f"{n} {k}" for k, n in counts.items()))
+    return 1 if counts["unexplained"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,10 @@
+# Scrapes both bridges of the lab. Their networks are isolated, so Prometheus joins both.
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: kafka-bridge
+    static_configs:
+      - targets: ["kbrs-bridge-java:8081"]
+        labels: {implementation: java}
+      - targets: ["kbrs-bridge-rust:8081"]
+        labels: {implementation: rust}

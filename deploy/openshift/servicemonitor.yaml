@@ -1,0 +1,11 @@
+# Needs monitoring for user-defined projects.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: kafka-bridge-rs
+  labels: {app.kubernetes.io/name: kafka-bridge-rs}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: kafka-bridge-rs}
+  endpoints:
+    - {port: management, path: /metrics, interval: 30s}
