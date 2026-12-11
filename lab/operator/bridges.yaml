@@ -1,0 +1,72 @@
+# Three ways to configure a bridge. They start with the Java image of the operator; lab/operator.sh replaces it.
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaBridge
+metadata:
+  name: plain
+spec:
+  replicas: 1
+  bootstrapServers: my-cluster-kafka-bootstrap:9092
+  http:
+    port: 8080
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaBridge
+metadata:
+  name: scram
+spec:
+  replicas: 1
+  bootstrapServers: my-cluster-kafka-bootstrap:9093
+  tls:
+    trustedCertificates:
+      - {secretName: my-cluster-cluster-ca-cert, pattern: "*.crt"}
+  authentication:
+    type: scram-sha-512
+    username: scram
+    passwordSecret: {secretName: scram, password: password}
+  http:
+    port: 8080
+    cors:
+      allowedOrigins: ["https://ok.example"]
+      allowedMethods: [GET, POST]
+  producer:
+    config: {acks: all, linger.ms: 0}
+  consumer:
+    timeoutSeconds: 60
+    config: {auto.offset.reset: earliest, max.poll.records: 10}
+  metricsConfig:
+    type: strimziMetricsReporter
+  jvmOptions: {"-Xms": 128m, "-Xmx": 128m}
+  resources:
+    limits: {memory: 512Mi}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaBridge
+metadata:
+  name: mutual
+spec:
+  replicas: 1
+  bootstrapServers: my-cluster-kafka-bootstrap:9094
+  tls:
+    trustedCertificates:
+      - {secretName: my-cluster-cluster-ca-cert, certificate: ca.crt}
+  authentication:
+    type: tls
+    certificateAndKey: {secretName: mutual, certificate: user.crt, key: user.key}
+  rack:
+    type: topology-label
+    topologyKey: kubernetes.io/hostname
+  http:
+    port: 8443
+    tls:
+      certificateAndKey: {secretName: bridge-https, certificate: tls.crt, key: tls.key}
+  logging:
+    type: inline
+    loggers: {rootLogger.level: WARN, logger.bridge.level: WARN}
+  template:
+    bridgeContainer:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000680000
+        readOnlyRootFilesystem: true
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}

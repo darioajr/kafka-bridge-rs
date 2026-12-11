@@ -53,7 +53,7 @@ running stacks.
 ## Configuration
 
 The settings of the Java bridge apply, including `kafka.*`, `kafka.producer.*`, `kafka.consumer.*`,
-`kafka.admin.*`, environment overrides and Kafka's environment, file and directory config providers. New ones:
+`kafka.admin.*`, environment overrides and Kafka's environment, file and directory and Strimzi's Kubernetes config providers. New ones:
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -62,7 +62,25 @@ The settings of the Java bridge apply, including `kafka.*`, `kafka.producer.*`, 
 
 `RUST_LOG` sets the log level (default `info`, which logs two lines per request like the Java bridge).
 
-## Deploy on OpenShift
+## Run it with the Strimzi operator
+
+Set `spec.image` of a `KafkaBridge` resource. Nothing else changes; remove the line to go back to the Java bridge.
+
+```yaml
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaBridge
+metadata:
+  name: my-bridge
+spec:
+  image: quay.io/darioajr/kafka-bridge-rs:0.1.0
+```
+
+[`deploy/strimzi/kafka-bridge.yaml`](deploy/strimzi/kafka-bridge.yaml) is a complete example with TLS and SCRAM-SHA-512.
+`lab/operator.sh up`, `test` and `down` check this on a local [kind](https://kind.sigs.k8s.io) cluster: three resources
+first run with the operator's Java image, then with this one, and have to give the same answers. See
+[what the operator can configure](docs/compatibility.md#strimzi-cluster-operator).
+
+## Deploy on OpenShift without the operator
 
 [`deploy/openshift`](deploy/openshift) has a binary build, deployment, service and service monitor for a cluster
 managed by Strimzi. It runs under the `restricted-v2` security context constraint by design, but has not been
@@ -84,10 +102,23 @@ oc start-build kafka-bridge-rs --from-dir=. --follow
 | `src/records.rs`, `src/json.rs` | JSON, text and binary formats, JSON written as Jackson does |
 | `conformance/` | Differential tests against the Java bridge |
 | `bench/` | k6 load, runner, raw results |
-| `lab/` | Containers for both stacks |
+| `lab/` | Containers for both stacks, operator test |
+| `image/` | Entry point for the operator, license collection |
+
+## Release
+
+The workflow [`image-quay.yml`](.github/workflows/image-quay.yml) tests, builds and scans every pull request. A tag
+publishes the image for amd64 and arm64, with SBOM and provenance, to `quay.io/darioajr/kafka-bridge-rs`:
+
+1. Once: create a Quay robot account with write permission, and store its name and token as the Actions secrets
+   `QUAY_USERNAME` and `QUAY_PASSWORD`.
+2. Set `version` in `Cargo.toml`, run `lab/dev.sh cargo check` to update `Cargo.lock`, and commit both.
+3. `git tag v0.1.0 && git push origin v0.1.0`. The tag must match the version.
+
+Quay makes new repositories private. After the first release, make this one public in its settings.
 
 ## License
 
 [Apache License 2.0](LICENSE), the license of Strimzi and Apache Kafka. [NOTICE](NOTICE) names the material taken
-from Strimzi. Strimzi, Apache Kafka, Red Hat and OpenShift are trademarks of their owners, none of whom endorse this
+from Strimzi. The image has the license texts of its dependencies in `/licenses`. Strimzi, Apache Kafka, Red Hat and OpenShift are trademarks of their owners, none of whom endorse this
 project.

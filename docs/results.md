@@ -105,8 +105,9 @@ settings, such as a smaller heap to save memory, were not tried.
   rates agree within 7 % for all three bridges, over slightly different time windows. Exact side effects are checked
   by the conformance suites.
 - k6 was the only load generator. wrk2 was not used.
-- The load figures were taken before a last change that adds one line to the output of `/metrics`. Both conformance
-  suites were run again after it.
+- All figures are from a build before three later changes: one more line in `/metrics`, support for the Strimzi
+  operator, and license texts and a dependency list in the image. The image has since grown from 56.9 to 59 MB (−87 %).
+  The load was not measured again; both conformance suites were run again and pass.
 
 ### Stability
 

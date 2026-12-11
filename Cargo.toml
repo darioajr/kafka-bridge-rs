@@ -11,6 +11,9 @@ publish = false
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "query"] }
 base64 = "0.22"
 fancy-regex = "0.14"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "grpc-tonic"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "rt-tokio"] }

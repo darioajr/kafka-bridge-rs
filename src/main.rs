@@ -6,6 +6,7 @@ mod consumer;
 mod http;
 mod json;
 mod kafka;
+mod kubernetes;
 mod metrics;
 mod producer;
 mod records;
@@ -13,6 +14,7 @@ mod schema;
 mod telemetry;
 mod tls;
 
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -33,9 +35,15 @@ use crate::http::{App, Connection, PlainListener};
 const DRAIN: Duration = Duration::from_secs(10);
 
 fn main() -> ExitCode {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).with_target(false).init();
-    match run() {
+    let path = config_path(std::env::args().skip(1));
+    let level = path.as_deref().and_then(config::log4j_level).unwrap_or("info");
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .with_ansi(std::io::stdout().is_terminal())
+        .init();
+    match run(path) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!("Error starting the bridge: {e}");
@@ -44,9 +52,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), String> {
+fn run(path: Option<PathBuf>) -> Result<(), String> {
     tracing::info!("Kafka Bridge RS {} is starting", env!("CARGO_PKG_VERSION"));
-    let path = config_path(std::env::args().skip(1)).ok_or("usage: kafka-bridge-rs --config-file <path>")?;
+    let path = path.ok_or("usage: kafka-bridge-rs --config-file <path>")?;
     let env = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
     let config = Config::load(&path, env)?;
     // Consumer operations block a thread each, idle ones are stopped after a few seconds.

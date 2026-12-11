@@ -41,7 +41,7 @@ The bridge refuses to start with these settings, rather than ignoring them, exce
 - `OAUTHBEARER` and Kerberos login for Kafka. Only PLAIN and SCRAM are accepted.
 - JKS stores and PKCS#12 truststores. PEM files and PKCS#12 keystores work.
 - `http.ssl.enabled.cipher.suites` and `http.ssl.named.groups`.
-- Kafka config providers other than environment, file and directory.
+- Kafka config providers other than environment, file, directory, Kubernetes Secret and Kubernetes ConfigMap.
 - `auto.offset.reset=by_duration:…`: creating the consumer fails with 422.
 - Kafka client settings without a librdkafka equivalent are ignored with a warning in the log.
 
@@ -50,6 +50,26 @@ Other limits:
 - JSON may be nested 128 levels deep.
 - Metrics have the names of the Java bridge where the quantity is the same, but Kafka client metrics (`kafka_*`) do
   not exist, and response times are a histogram instead of a summary.
+
+## Strimzi Cluster Operator
+
+`lab/operator.sh` checks release 1.3.1 of the operator with three resources: plain Kafka, TLS with SCRAM-SHA-512, and
+client certificates with HTTPS, rack awareness, a read-only file system and an arbitrary user ID. Each starts with the
+default Java image (1.2.1) and is then switched to this one through `spec.image`. Answers, records and committed
+offsets are the same.
+
+| Resource field | Support |
+|---|---|
+| `tls`, `authentication` types `tls`, `scram-sha-256`, `scram-sha-512`, `plain` | Yes. Certificates and passwords are read from Secrets through the Kubernetes API, like the Java bridge does |
+| `authentication` type `custom` | Only with PLAIN or SCRAM; no OAuth and no Kerberos |
+| `http`, `http.cors`, `http.tls` | Yes, except `ssl.enabled.cipher.suites` and named groups |
+| `producer`, `consumer`, `adminClient`, `rack`, `template`, `resources`, probes | Yes, with the Kafka settings listed above |
+| `logging` | One level for everything: `logger.bridge.level`, or else `rootLogger.level`. A change applies after a restart |
+| `metricsConfig` | Both types turn on the same metrics. Exporter rules and the allow list are ignored |
+| `tracing` type `opentelemetry` | Expected to work, as it uses the same `OTEL_*` variables, but not part of this test |
+| `jvmOptions` | Ignored |
+
+`scram-sha-256` and `plain` use the same code as the tested types, but were not run under the operator.
 
 ## Deliberate design differences
 

@@ -1,0 +1,45 @@
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaNodePool
+metadata:
+  name: node
+  labels: {strimzi.io/cluster: my-cluster}
+spec:
+  replicas: 1
+  roles: [controller, broker]
+  storage: {type: ephemeral}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: Kafka
+metadata:
+  name: my-cluster
+spec:
+  kafka:
+    listeners:
+      - {name: plain, port: 9092, type: internal, tls: false}
+      - {name: scram, port: 9093, type: internal, tls: true, authentication: {type: scram-sha-512}}
+      - {name: mutual, port: 9094, type: internal, tls: true, authentication: {type: tls}}
+    config:
+      offsets.topic.replication.factor: 1
+      transaction.state.log.replication.factor: 1
+      transaction.state.log.min.isr: 1
+      default.replication.factor: 1
+      min.insync.replicas: 1
+      auto.create.topics.enable: false
+  entityOperator:
+    userOperator: {}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaUser
+metadata:
+  name: scram
+  labels: {strimzi.io/cluster: my-cluster}
+spec:
+  authentication: {type: scram-sha-512}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaUser
+metadata:
+  name: mutual
+  labels: {strimzi.io/cluster: my-cluster}
+spec:
+  authentication: {type: tls}

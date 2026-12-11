@@ -1,0 +1,37 @@
+# The Rust bridge run by the Strimzi Cluster Operator: the only difference from a Java bridge is spec.image.
+# Expects a Kafka cluster "my-cluster" with a TLS listener on port 9093 that uses SCRAM-SHA-512.
+#   oc apply -n <project> -f deploy/strimzi/kafka-bridge.yaml
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaUser
+metadata:
+  name: kafka-bridge-rs
+  labels:
+    strimzi.io/cluster: my-cluster
+spec:
+  authentication:
+    type: scram-sha-512
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaBridge
+metadata:
+  name: kafka-bridge-rs
+spec:
+  image: quay.io/darioajr/kafka-bridge-rs:0.1.0
+  # Consumers live in the memory of one pod.
+  replicas: 1
+  bootstrapServers: my-cluster-kafka-bootstrap:9093
+  tls:
+    trustedCertificates:
+      - secretName: my-cluster-cluster-ca-cert
+        pattern: "*.crt"
+  authentication:
+    type: scram-sha-512
+    username: kafka-bridge-rs
+    passwordSecret:
+      secretName: kafka-bridge-rs
+      password: password
+  http:
+    port: 8080
+  resources:
+    requests: {cpu: 100m, memory: 64Mi}
+    limits: {memory: 512Mi}

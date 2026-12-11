@@ -5,13 +5,17 @@ RUN dnf install -y --nodocs --setopt=install_weak_deps=0 \
     && dnf clean all
 
 FROM toolchain AS build
+# Records the dependencies in the binary, where vulnerability scanners and SBOM generators find them.
+RUN cargo install --locked --root /usr/local cargo-auditable@0.7.8
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 # Dependencies (librdkafka included) are compiled in their own layer, so source edits do not rebuild them.
-RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release --locked && rm -rf src
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo auditable build --release --locked && rm -rf src
 COPY src ./src
 COPY resources ./resources
-RUN touch src/main.rs && cargo build --release --locked
+RUN touch src/main.rs && cargo auditable build --release --locked
+COPY image/licenses.sh /
+RUN /licenses.sh /licenses
 
 # ubi-micro has no package manager: runtime libraries are installed into its root file system from here.
 FROM registry.access.redhat.com/ubi9/ubi-micro:latest AS micro
@@ -28,7 +32,11 @@ LABEL name="kafka-bridge-rs" \
       license="Apache-2.0"
 COPY --from=rootfs /rootfs/ /
 COPY LICENSE NOTICE /licenses/
+COPY --from=build /licenses /licenses/third-party
+# Entry point and paths that the Strimzi Cluster Operator expects.
+COPY --chmod=755 image/kafka_bridge_run.sh /opt/strimzi/bin/docker/kafka_bridge_run.sh
 COPY --from=build /src/target/release/kafka-bridge-rs /usr/local/bin/kafka-bridge-rs
 USER 1001
 EXPOSE 8080 8081
-ENTRYPOINT ["/usr/local/bin/kafka-bridge-rs"]
+# No entry point, like the Java image: the operator passes its script as arguments, which would be appended to it.
+CMD ["/usr/local/bin/kafka-bridge-rs"]

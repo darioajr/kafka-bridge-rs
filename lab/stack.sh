@@ -18,7 +18,8 @@ net="kbrs-$impl"; kafka="kbrs-kafka-$impl"; bridge="kbrs-bridge-$impl"
 case "$impl" in
   java) api=18080; mgmt=18081; image="$JAVA_IMAGE";
         cmd=(/opt/strimzi/bin/kafka_bridge_run.sh --config-file=/config/bridge.properties) ;;
-  rust) api=28080; mgmt=28081; image="$RUST_IMAGE"; cmd=(--config-file=/config/bridge.properties) ;;
+  rust) api=28080; mgmt=28081; image="$RUST_IMAGE"; 
+        cmd=(/usr/local/bin/kafka-bridge-rs --config-file=/config/bridge.properties) ;;
   *) echo "unknown implementation: $impl" >&2; exit 2 ;;
 esac
 

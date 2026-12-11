@@ -121,6 +121,8 @@ pub fn client_config(role: Role, props: &Props) -> Result<ClientConfig, String> 
                 c.set(&k["librdkafka.".len()..], value);
             }
             k if BRIDGE.contains(&k) || k.starts_with("ssl.truststore.") || k.starts_with("ssl.keystore.") => {}
+            // Java plug-ins for metrics. The operator adds them when a resource asks for strimziMetricsReporter.
+            k if k == "metric.reporters" || k.starts_with("prometheus.metrics.reporter.") => {}
             "security.protocol" => {
                 c.set("security.protocol", value.to_ascii_lowercase());
             }

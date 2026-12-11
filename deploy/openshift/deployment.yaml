@@ -20,7 +20,7 @@ spec:
       containers:
         - name: bridge
           image: kafka-bridge-rs:latest
-          args: ["--config-file=/etc/bridge/bridge.properties"]
+          command: [/usr/local/bin/kafka-bridge-rs, "--config-file=/etc/bridge/bridge.properties"]
           ports:
             - {name: rest-api, containerPort: 8080}
             - {name: management, containerPort: 8081}

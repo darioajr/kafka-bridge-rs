@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::kubernetes::{Kind, Resources};
+
 pub type Props = BTreeMap<String, String>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,8 +60,8 @@ impl Config {
         Self::from_props(props)
     }
 
-    pub fn from_props(mut p: Props) -> Result<Self, String> {
-        resolve_providers(&mut p)?;
+    pub fn from_props(p: Props) -> Result<Self, String> {
+        let mut resources = Resources::default();
         let get = |k: &str| p.get(k).map(String::as_str);
         let flag = |k: &str, default: bool| get(k).map_or(default, |v| v.trim().eq_ignore_ascii_case("true"));
         let number = |k: &str, default: i64| match get(k) {
@@ -122,60 +124,99 @@ impl Config {
                 }
                 None => false,
             },
-            kafka_producer: kafka_scope(&p, "producer."),
-            kafka_consumer: kafka_scope(&p, "consumer."),
-            kafka_admin: kafka_scope(&p, "admin."),
+            kafka_producer: kafka_scope(&p, "producer.", &mut resources)?,
+            kafka_consumer: kafka_scope(&p, "consumer.", &mut resources)?,
+            kafka_admin: kafka_scope(&p, "admin.", &mut resources)?,
         })
     }
 }
 
-/// `kafka.*` settings overlaid with `kafka.<scope>*` ones.
-fn kafka_scope(p: &Props, scope: &str) -> Props {
+/// `kafka.*` settings overlaid with `kafka.<scope>*` ones, with references to config providers replaced. Providers
+/// may be declared for all clients or, as the Strimzi operator does, for each kind of client.
+fn kafka_scope(p: &Props, scope: &str, resources: &mut Resources) -> Result<Props, String> {
     let kafka = || p.iter().filter_map(|(k, v)| k.strip_prefix("kafka.").map(|k| (k, v)));
-    let common = kafka()
-        .filter(|(k, _)| !["producer.", "consumer.", "admin.", "config.providers"].iter().any(|s| k.starts_with(s)));
+    let common = kafka().filter(|(k, _)| !["producer.", "consumer.", "admin."].iter().any(|s| k.starts_with(s)));
     let scoped = kafka().filter_map(|(k, v)| k.strip_prefix(scope).map(|k| (k, v)));
-    common.chain(scoped).map(|(k, v)| (k.to_owned(), v.clone())).collect()
-}
-
-/// Expands `${provider:path:key}` in Kafka settings. These are the Kafka config providers the Strimzi operator relies
-/// on; only environment, properties-file and directory providers exist outside the JVM.
-fn resolve_providers(p: &mut Props) -> Result<(), String> {
-    let Some(names) = p.get("kafka.config.providers").cloned() else { return Ok(()) };
-    let classes: BTreeMap<String, String> = names
-        .split(',')
-        .map(str::trim)
-        .filter_map(|n| p.get(&format!("kafka.config.providers.{n}.class")).map(|c| (n.to_owned(), c.clone())))
-        .collect();
-    for (key, value) in p.iter_mut().filter(|(k, _)| k.starts_with("kafka.")) {
-        let mut out = String::new();
-        let mut rest = value.as_str();
-        while let Some((before, after)) = rest.split_once("${") {
-            let Some((reference, tail)) = after.split_once('}') else { break };
-            out.push_str(before);
-            let (name, argument) = reference.split_once(':').unwrap_or((reference, ""));
-            match classes.get(name) {
-                Some(class) => out.push_str(&provide(class, argument).map_err(|e| format!("{key}: {e}"))?),
-                None => out.push_str(&format!("${{{reference}}}")),
-            }
-            rest = tail;
-        }
-        out.push_str(rest);
-        *value = out;
+    let merged: Props = common.chain(scoped).map(|(k, v)| (k.to_owned(), v.clone())).collect();
+    let (providers, mut settings): (Props, Props) =
+        merged.into_iter().partition(|(k, _)| k.starts_with("config.providers"));
+    for (key, value) in &mut settings {
+        *value = resolve(value, &providers, resources).map_err(|e| format!("kafka.{key}: {e}"))?;
     }
-    Ok(())
+    Ok(settings)
 }
 
-fn provide(class: &str, argument: &str) -> Result<String, String> {
-    let read = |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()));
+/// Expands `${provider:path:key}`. References to providers that are not declared stay as they are, as in Java.
+fn resolve(value: &str, providers: &Props, resources: &mut Resources) -> Result<String, String> {
+    let declared = providers.get("config.providers").map_or("", String::as_str);
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some((before, after)) = rest.split_once("${") {
+        let Some((reference, tail)) = after.split_once('}') else { break };
+        out.push_str(before);
+        let (name, argument) = reference.split_once(':').unwrap_or((reference, ""));
+        let option = |o: &str| providers.get(&format!("config.providers.{name}.{o}")).map(String::as_str);
+        match option("class").filter(|_| declared.split(',').any(|n| n.trim() == name)) {
+            Some(class) => out.push_str(&provide(class, argument, option, resources)?),
+            None => out.push_str(&format!("${{{reference}}}")),
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+fn provide<'a>(
+    class: &str,
+    argument: &str,
+    option: impl Fn(&str) -> Option<&'a str>,
+    resources: &mut Resources,
+) -> Result<String, String> {
+    let read = |path: &Path| {
+        let real = path.canonicalize().map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let allowed = option("param.allowed.paths").is_none_or(|dirs| {
+            dirs.split(',').map(|d| Path::new(d.trim())).any(|d| d.canonicalize().is_ok_and(|d| real.starts_with(d)))
+        });
+        if !allowed {
+            return Err(format!("{} is outside of allowed.paths", path.display()));
+        }
+        std::fs::read_to_string(real).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    };
     let (path, key) = argument.rsplit_once(':').unwrap_or(("", argument));
     match class.rsplit('.').next().unwrap_or(class) {
-        "EnvVarConfigProvider" => std::env::var(key).map_err(|_| format!("environment variable {key} is not set")),
+        "EnvVarConfigProvider" => {
+            if let Some(pattern) = option("param.allowlist.pattern") {
+                let regex = fancy_regex::Regex::new(&format!("\\A(?:{pattern})\\z"))
+                    .map_err(|e| format!("allowlist.pattern: {e}"))?;
+                if !regex.is_match(key).unwrap_or(false) {
+                    return Err(format!("environment variable {key} is not in allowlist.pattern"));
+                }
+            }
+            std::env::var(key).map_err(|_| format!("environment variable {key} is not set"))
+        }
         "DirectoryConfigProvider" => read(&Path::new(path).join(key)),
         "FileConfigProvider" => {
             parse_properties(&read(Path::new(path))?).remove(key).ok_or(format!("no key {key} in {path}"))
         }
+        "KubernetesSecretConfigProvider" => resources.value(Kind::Secret, path, key),
+        "KubernetesConfigMapConfigProvider" => resources.value(Kind::ConfigMap, path, key),
         other => Err(format!("config provider {other} is not supported")),
+    }
+}
+
+/// Log level of the bridge in the Log4j 2 file that the Strimzi operator mounts next to the configuration.
+pub fn log4j_level(config_file: &Path) -> Option<&'static str> {
+    let file = config_file.with_file_name("log4j2.properties");
+    let p = parse_properties(&std::fs::read_to_string(file).ok()?);
+    let level = p.get("logger.bridge.level").or_else(|| p.get("rootLogger.level"))?;
+    match level.trim().to_ascii_uppercase().as_str() {
+        "OFF" => Some("off"),
+        "FATAL" | "ERROR" => Some("error"),
+        "WARN" => Some("warn"),
+        "INFO" => Some("info"),
+        "DEBUG" => Some("debug"),
+        "TRACE" | "ALL" => Some("trace"),
+        _ => None,
     }
 }
 
@@ -307,6 +348,26 @@ mod tests {
         assert_eq!(c.kafka_admin["sasl.jaas.config"], "m required password=\"s3cret\";");
         assert_eq!(c.kafka_admin["y"], "${other:1}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn operator_style_providers() {
+        let text = "kafka.bootstrap.servers=b:9092\nkafka.sasl.jaas.config=x password=\"${e:PATH}\";\n\
+                    kafka.admin.config.providers=e,f\nkafka.admin.config.providers.e.class=o.EnvVarConfigProvider\n\
+                    kafka.admin.config.providers.e.param.allowlist.pattern=.*\n\
+                    kafka.admin.config.providers.f.class=o.FileConfigProvider\n\
+                    kafka.admin.config.providers.f.param.allowed.paths=/nonexistent\n";
+        let c = Config::from_props(props(text)).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        assert_eq!(c.kafka_admin["sasl.jaas.config"], format!("x password=\"{path}\";"));
+        assert_eq!(c.kafka_producer["sasl.jaas.config"], "x password=\"${e:PATH}\";");
+        assert!(!c.kafka_admin.keys().any(|k| k.starts_with("config.providers")));
+        for bad in [
+            "kafka.admin.x=${f:/etc/hosts:k}",
+            "kafka.admin.config.providers.e.param.allowlist.pattern=HOME\nkafka.admin.x=${e:PATH}",
+        ] {
+            assert!(Config::from_props(props(&format!("{text}{bad}"))).is_err(), "{bad}");
+        }
     }
 
     #[test]
