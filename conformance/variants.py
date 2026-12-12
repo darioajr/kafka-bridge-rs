@@ -152,6 +152,28 @@ class Variant(Runner):
             self.start(props)
             self.round_trip(case)
 
+    def v_kafkatls(self):
+        """TLS versions and cipher suites of the Kafka clients, in the names of the Java client."""
+        self.secure_setup()
+        works = (("tls12-suite", {"kafka.ssl.enabled.protocols": "TLSv1.2",
+                                  "kafka.ssl.cipher.suites": "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"}),
+                 ("tls13-suite", {"kafka.ssl.enabled.protocols": "TLSv1.3", "kafka.ssl.cipher.suites": "TLS_AES_256_GCM_SHA384"}),
+                 ("mixed-suites", {"kafka.ssl.cipher.suites": "TLS_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}),
+                 ("protocol-tls12", {"kafka.ssl.protocol": "TLSv1.2"}))
+        for case, props in works:
+            self.start({**sasl("SCRAM-SHA-512"), **props})
+            self.round_trip(f"kafkatls.{case}")
+        # The broker has an RSA certificate; no common version with the second.
+        fails = (("ecdsa-only", {"kafka.ssl.cipher.suites": "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256"}),
+                 ("tls13-without-suite", {"kafka.ssl.enabled.protocols": "TLSv1.3",
+                                          "kafka.ssl.cipher.suites": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"}))
+        for case, props in fails:
+            ready = self.start({**sasl("SCRAM-SHA-512"), **props}, wait_ready=False)
+            self.record(f"kafkatls.{case}.ready", {"ready": ready})
+            self.http(f"kafkatls.{case}.produce", "POST", f"/topics/{self.topic('acl')}", {"records": [{"value": "a"}]}, TEXT)
+            self.fresh()
+            self.http(f"kafkatls.{case}.list", "GET", "/topics")
+
     def v_acl(self):
         self.secure_setup()
         self.start(sasl("SCRAM-SHA-512"))

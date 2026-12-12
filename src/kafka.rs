@@ -53,7 +53,6 @@ const SAME: &[&str] = &[
     "connections.max.idle.ms",
     "metadata.max.age.ms",
     "sasl.kerberos.service.name",
-    "ssl.cipher.suites",
     "ssl.key.password",
 ];
 
@@ -139,6 +138,13 @@ pub fn client_config(role: Role, props: &Props) -> Result<ClientConfig, String> 
                     .ok_or("sasl.jaas.config: only login modules with username and password are supported")?;
                 c.set("sasl.username", user).set("sasl.password", password);
             }
+            "ssl.cipher.suites" => {
+                if let Some(list) = crate::openssl::cipher_list(props)? {
+                    c.set(key, list);
+                }
+            }
+            // Apply to the whole process, see openssl::configure.
+            "ssl.enabled.protocols" | "ssl.protocol" => {}
             "ssl.endpoint.identification.algorithm" => {
                 c.set(key, if value.is_empty() { "none" } else { value });
             }
@@ -319,6 +325,12 @@ impl Refusal {
                 ("SaslAuthenticationException", authentication_message(reason).to_owned())
             }
             Some(Code::SSL) if reason.contains("handshake failed") => {
+                ("SslAuthenticationException", "SSL handshake failed".to_owned())
+            }
+            // OpenSSL refused to start the handshake, as when no protocol version is left.
+            Some(Code::BrokerTransportFailure)
+                if reason.contains("SSL routines") && reason.contains("SSL_HANDSHAKE") =>
+            {
                 ("SslAuthenticationException", "SSL handshake failed".to_owned())
             }
             _ => return,

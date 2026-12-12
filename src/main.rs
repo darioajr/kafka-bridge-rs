@@ -8,6 +8,7 @@ mod json;
 mod kafka;
 mod kubernetes;
 mod metrics;
+mod openssl;
 mod producer;
 mod records;
 mod schema;
@@ -57,6 +58,14 @@ fn run(path: Option<PathBuf>) -> Result<(), String> {
     let path = path.ok_or("usage: kafka-bridge-rs --config-file <path>")?;
     let env = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
     let config = Config::load(&path, env)?;
+    let mut kafka_clients = vec![("admin.", &config.kafka_admin)];
+    if config.producer_enabled {
+        kafka_clients.push(("producer.", &config.kafka_producer));
+    }
+    if config.consumer_enabled {
+        kafka_clients.push(("consumer.", &config.kafka_consumer));
+    }
+    openssl::configure(&kafka_clients)?;
     // Consumer operations block a thread each, idle ones are stopped after a few seconds.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

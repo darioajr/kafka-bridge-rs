@@ -8,7 +8,7 @@ configuration file as the Rust bridge. Each bridge has its own network and broke
 | Suite | Checks | Identical | Accepted | Unexplained |
 |---|---:|---:|---:|---:|
 | `conformance/run.py` | 349 | 343 | 6 | 0 |
-| `conformance/variants.py` | 82 | 81 | 1 | 0 |
+| `conformance/variants.py` | 112 | 111 | 1 | 0 |
 
 A check compares status code, content type and body byte for byte. Only UUIDs, the current time and the order of
 lists that Java returns in hash order are normalized. Side effects (records with partition, offset, headers and
@@ -18,8 +18,9 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
   and binary records, polling, limits, commits, automatic commits, seeks, subscriptions and patterns, rebalances,
   `Forwarded` and `X-Forwarded-*` headers. It gives the same result with `bridge.producer.mode=per-connection`.
 - **`variants.py`**: CORS, disabled producer or consumer, idle consumer timeout, HTTPS with TLS 1.2 and 1.3, HTTP/2,
-  Kafka over TLS with SCRAM-SHA-512, SCRAM-SHA-256, PLAIN and client certificates, wrong password, denied topics and
-  groups, and SIGTERM with a request in progress.
+  Kafka over TLS with SCRAM-SHA-512, SCRAM-SHA-256, PLAIN and client certificates, `ssl.enabled.protocols`,
+  `ssl.protocol` and `ssl.cipher.suites` of the Kafka clients, including combinations that leave nothing to
+  negotiate, wrong password, denied topics and groups, and SIGTERM with a request in progress.
 
 With tracing on, both bridges produce spans with the same names, kinds and parents, and add `traceparent` to records. That was
 compared by hand. The only attribute missing in Rust is `messaging.client_id`.
@@ -47,6 +48,10 @@ The bridge refuses to start with these settings, rather than ignoring them, exce
 
 Other limits:
 
+- `ssl.enabled.protocols`, `ssl.protocol` and the TLS 1.3 suites of `ssl.cipher.suites` apply to all Kafka clients of
+  the process, because librdkafka has no setting for them: they go into OpenSSL's defaults, on top of the system
+  configuration and its crypto policy. Producer, consumer and admin settings that differ in them are refused. The
+  versions must form a range: `TLSv1.1,TLSv1.3` is refused. The TLS 1.2 suites apply to each client.
 - JSON may be nested 128 levels deep.
 - Metrics have the names of the Java bridge where the quantity is the same, but Kafka client metrics (`kafka_*`) do
   not exist, and response times are a histogram instead of a summary.
