@@ -4,6 +4,7 @@ Kafka authentication and authorization, and shutdown.
 
 Needs both stacks started with a secured broker:
   lab/certs.sh; for i in java rust; do lab/stack.sh down $i; KAFKA_SECURE=1 lab/stack.sh up $i; done
+and, for the TLS handshakes of httpstls, the toolchain image that `lab/dev.sh true` builds.
 
   conformance/variants.py [variant...]      run all or the given variants and compare
 """
@@ -30,6 +31,24 @@ def sasl(mechanism, password="bridge-secret"):
 
 HTTPS = {"http.ssl.enable": "true", "http.ssl.certificate.location": "/certs/bridge.crt",
          "http.ssl.key.location": "/certs/bridge.key"}
+# OpenSSL client for TLS handshakes; the image is built by lab/dev.sh.
+PROBE_IMAGE = "localhost/kbrs-toolchain"
+# What a client offers, in its order of preference. TLS 1.2 offers with groups allow ECDHE only, so the server cannot
+# fall back to DHE, which only Java has.
+OFFERS = {
+    "tls12.aes128-first": ["-tls1_2", "-cipher", "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384"],
+    "tls12.aes256-first": ["-tls1_2", "-cipher", "ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256"],
+    "tls12.aes256-only": ["-tls1_2", "-cipher", "ECDHE-RSA-AES256-GCM-SHA384"],
+    "tls12.aes128-chacha": ["-tls1_2", "-cipher", "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-CHACHA20-POLY1305"],
+    "tls13.aes256-first": ["-tls1_3", "-ciphersuites", "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"],
+    "tls13.aes128-first": ["-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384"],
+    "tls13.aes128-chacha": ["-tls1_3", "-ciphersuites", "TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"],
+    "tls12.p256-first": ["-tls1_2", "-cipher", "ECDHE-RSA-AES256-GCM-SHA384", "-groups", "prime256v1:secp384r1:X25519"],
+    "tls12.x25519-first": ["-tls1_2", "-cipher", "ECDHE-RSA-AES256-GCM-SHA384", "-groups", "X25519:secp384r1:prime256v1"],
+    "tls13.p384": ["-tls1_3", "-groups", "secp384r1"],
+    "tls13.p256": ["-tls1_3", "-groups", "prime256v1"],
+    "tls13.x25519": ["-tls1_3", "-groups", "X25519"],
+}
 
 
 class Variant(Runner):
@@ -127,6 +146,42 @@ class Variant(Runner):
                 self.record(f"https.{case}.plain-http", {"status": plain.getresponse().status})
             except (OSError, http.client.HTTPException):
                 self.record(f"https.{case}.plain-http", {"refused": True})
+
+    def tls_probe(self, case, args):
+        """Handshake with the API port from inside the stack's network: what was negotiated, or the alert."""
+        p = subprocess.run(["podman", "run", "--rm", "--network", f"kbrs-{self.name}", PROBE_IMAGE, "openssl", "s_client",
+                            "-connect", f"kbrs-bridge-{self.name}:8080", "-brief", *args],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        out = p.stdout + p.stderr
+        got = dict(re.findall(r"^(Protocol version|Ciphersuite|Peer Temp Key): (.*)$", out, re.M))
+        if "Ciphersuite" in got:
+            self.record(case, {"protocol": got["Protocol version"], "suite": got["Ciphersuite"], "key": got.get("Peer Temp Key")})
+        else:
+            alert = re.search(r"SSL alert number (\d+)", out)
+            self.record(case, {"refused": f"alert {alert[1]}" if alert else "closed" if "unexpected eof" in out else out[-200:]})
+
+    def v_httpstls(self):
+        """Cipher suites and named groups of the API server, and which ones are chosen for a client."""
+        configs = (
+            ("default", {}, OFFERS),
+            ("list", {"http.ssl.enabled.cipher.suites": "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,"
+                      "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_AES_128_GCM_SHA256,TLS_AES_256_GCM_SHA384",
+                      "http.ssl.named.groups": "secp256r1,secp384r1,x25519"}, OFFERS),
+            ("tls12-suite", {"http.ssl.enabled.cipher.suites": "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"},
+             ("tls12.aes256-first", "tls12.aes256-only", "tls13.aes256-first")),
+            ("tls13-suite", {"http.ssl.enabled.cipher.suites": "TLS_AES_128_GCM_SHA256,TLS_CHACHA20_POLY1305_SHA256"},
+             ("tls13.aes256-first", "tls13.aes128-chacha", "tls12.aes128-first")),
+            ("groups-p384", {"http.ssl.named.groups": "secp384r1,bogus"},
+             ("tls13.p384", "tls13.p256", "tls13.x25519", "tls12.p256-first")),
+            # Java splits lists without trimming: " x25519" is not a group.
+            ("groups-space", {"http.ssl.named.groups": "secp384r1, x25519"}, ("tls13.p384", "tls13.x25519")),
+        )
+        for config, props, offers in configs:
+            self.start({**HTTPS, **props})
+            for offer in offers:
+                self.tls_probe(f"httpstls.{config}.{offer}", OFFERS[offer])
+        ready = self.start({**HTTPS, "http.ssl.enabled.cipher.suites": "TLS_AES_128_GCM_SHA256,BOGUS"}, wait_ready=False)
+        self.record("httpstls.unknown-suite.ready", {"ready": ready})
 
     def round_trip(self, case):
         t, g = self.topic("acl"), f"ok-{self.run}-{case}"

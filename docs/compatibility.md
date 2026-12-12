@@ -8,7 +8,7 @@ configuration file as the Rust bridge. Each bridge has its own network and broke
 | Suite | Checks | Identical | Accepted | Unexplained |
 |---|---:|---:|---:|---:|
 | `conformance/run.py` | 349 | 343 | 6 | 0 |
-| `conformance/variants.py` | 112 | 111 | 1 | 0 |
+| `conformance/variants.py` | 149 | 144 | 5 | 0 |
 
 A check compares status code, content type and body byte for byte. Only UUIDs, the current time and the order of
 lists that Java returns in hash order are normalized. Side effects (records with partition, offset, headers and
@@ -18,6 +18,7 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
   and binary records, polling, limits, commits, automatic commits, seeks, subscriptions and patterns, rebalances,
   `Forwarded` and `X-Forwarded-*` headers. It gives the same result with `bridge.producer.mode=per-connection`.
 - **`variants.py`**: CORS, disabled producer or consumer, idle consumer timeout, HTTPS with TLS 1.2 and 1.3, HTTP/2,
+  cipher suites and named groups of the API server and which of them a client gets,
   Kafka over TLS with SCRAM-SHA-512, SCRAM-SHA-256, PLAIN and client certificates, `ssl.enabled.protocols`,
   `ssl.protocol` and `ssl.cipher.suites` of the Kafka clients, including combinations that leave nothing to
   negotiate, wrong password, denied topics and groups, and SIGTERM with a request in progress.
@@ -34,6 +35,8 @@ compared by hand. The only attribute missing in Rust is `messaging.client_id`.
 | Commit of a negative offset, seek without partition number | 500, plain text | 500, JSON error like all others |
 | Record with `"timestamp": 0` | Stored as 0 | Stored as the current time, because librdkafka reads 0 as "not set" |
 | Exit code after SIGTERM | 143 | 0 |
+| Unknown name in `http.ssl.enabled.cipher.suites` | Starts, then fails every TLS handshake | Refuses to start |
+| TLS 1.3 client without a group in common | Alert `unexpected_message` | Alert `handshake_failure` |
 
 ## Not supported
 
@@ -41,7 +44,6 @@ The bridge refuses to start with these settings, rather than ignoring them, exce
 
 - `OAUTHBEARER` and Kerberos login for Kafka. Only PLAIN and SCRAM are accepted.
 - JKS stores and PKCS#12 truststores. PEM files and PKCS#12 keystores work.
-- `http.ssl.enabled.cipher.suites` and `http.ssl.named.groups`.
 - Kafka config providers other than environment, file, directory, Kubernetes Secret and Kubernetes ConfigMap.
 - `auto.offset.reset=by_duration:…`: creating the consumer fails with 422.
 - Kafka client settings without a librdkafka equivalent are ignored with a warning in the log.
@@ -52,6 +54,11 @@ Other limits:
   the process, because librdkafka has no setting for them: they go into OpenSSL's defaults, on top of the system
   configuration and its crypto policy. Producer, consumer and admin settings that differ in them are refused. The
   versions must form a range: `TLSv1.1,TLSv1.3` is refused. The TLS 1.2 suites apply to each client.
+- The API server offers only ECDHE key exchange with AES-GCM or ChaCha20: no DHE, CBC or RSA key exchange suites, even
+  when `http.ssl.enabled.cipher.suites` lists them, and the groups x25519, secp256r1, secp384r1 and the ML-KEM hybrids,
+  but not x448, secp521r1 or ffdhe. Others in the lists are skipped with a warning; if nothing is left, the bridge does
+  not start. As in Java, the server's order of cipher suites decides: the JDK's order by default, otherwise that of
+  the Java bridge, which keeps the list in a hash set. The client's order of groups decides.
 - JSON may be nested 128 levels deep.
 - Metrics have the names of the Java bridge where the quantity is the same, but Kafka client metrics (`kafka_*`) do
   not exist, and response times are a histogram instead of a summary.
@@ -67,7 +74,7 @@ offsets are the same.
 |---|---|
 | `tls`, `authentication` types `tls`, `scram-sha-256`, `scram-sha-512`, `plain` | Yes. Certificates and passwords are read from Secrets through the Kubernetes API, like the Java bridge does |
 | `authentication` type `custom` | Only with PLAIN or SCRAM; no OAuth and no Kerberos |
-| `http`, `http.cors`, `http.tls` | Yes, except `ssl.enabled.cipher.suites` and named groups |
+| `http`, `http.cors`, `http.tls` | Yes, with the cipher suites and groups listed above |
 | `producer`, `consumer`, `adminClient`, `rack`, `template`, `resources`, probes | Yes, with the Kafka settings listed above |
 | `logging` | One level for everything: `logger.bridge.level`, or else `rootLogger.level`. A change applies after a restart |
 | `metricsConfig` | Both types turn on the same metrics. Exporter rules and the allow list are ignored |

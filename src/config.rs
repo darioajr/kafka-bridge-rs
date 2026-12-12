@@ -21,6 +21,10 @@ pub struct Tls {
     pub key_pem: Vec<u8>,
     pub tls12: bool,
     pub tls13: bool,
+    /// `http.ssl.enabled.cipher.suites`, Java names. `None` keeps the defaults of Java.
+    pub cipher_suites: Option<Vec<String>>,
+    /// `http.ssl.named.groups`, Java names. `None` keeps the defaults.
+    pub named_groups: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
@@ -233,19 +237,30 @@ fn load_tls(p: &Props) -> Result<Tls, String> {
                     .into());
             }
         };
-    // Refuse restrictions that would not be applied rather than serve something weaker than configured.
-    for unsupported in ["enabled.cipher.suites", "named.groups"] {
-        if get(unsupported).is_some() {
-            return Err(format!("http.ssl.{unsupported} is not supported"));
-        }
-    }
     let protocols = get("enabled.protocols").map_or("TLSv1.2,TLSv1.3", String::as_str);
     let enabled = |v: &str| protocols.split(',').any(|x| x.trim() == v);
     let (tls12, tls13) = (enabled("TLSv1.2"), enabled("TLSv1.3"));
     if !tls12 && !tls13 {
         return Err(format!("http.ssl.enabled.protocols: none of '{protocols}' is supported"));
     }
-    Ok(Tls { cert_pem, key_pem, tls12, tls13 })
+    let list = |k: &str| get(k).filter(|v| !v.is_empty()).map(|v| java_split(v));
+    Ok(Tls {
+        cert_pem,
+        key_pem,
+        tls12,
+        tls13,
+        cipher_suites: list("enabled.cipher.suites"),
+        named_groups: list("named.groups"),
+    })
+}
+
+/// `String.split(",")` of Java: no trimming, trailing empty items dropped.
+fn java_split(value: &str) -> Vec<String> {
+    let mut items: Vec<String> = value.split(',').map(str::to_owned).collect();
+    while items.last().is_some_and(String::is_empty) {
+        items.pop();
+    }
+    items
 }
 
 /// Java `Properties.load` syntax.
