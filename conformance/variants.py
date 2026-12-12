@@ -2,13 +2,13 @@
 """Differential checks that need another bridge configuration: CORS, disabled parts, consumer timeout, HTTPS,
 Kafka authentication and authorization, and shutdown.
 
-Needs both stacks started with a secured broker:
-  lab/certs.sh; for i in java rust; do lab/stack.sh down $i; KAFKA_SECURE=1 lab/stack.sh up $i; done
-and, for the TLS handshakes of httpstls, the toolchain image that `lab/dev.sh true` builds.
+Needs both stacks started with a secured broker and Keycloak:
+  lab/certs.sh; for i in java rust; do lab/stack.sh down $i; KAFKA_SECURE=1 KAFKA_OAUTH=1 lab/stack.sh up $i; done
+and, for the TLS handshakes of httpstls and the tokens of oauth, the toolchain image that `lab/dev.sh true` builds.
 
   conformance/variants.py [variant...]      run all or the given variants and compare
 """
-import http.client, json, os, pathlib, re, ssl, subprocess, sys, threading, time
+import base64, http.client, json, os, pathlib, re, ssl, subprocess, sys, threading, time, uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from run import BIN, JSON, TARGETS, TEXT, V2, Runner
@@ -27,6 +27,59 @@ def sasl(mechanism, password="bridge-secret"):
     module = "plain.PlainLoginModule" if mechanism == "PLAIN" else "scram.ScramLoginModule"
     return {**SASL, "kafka.sasl.mechanism": mechanism,
             "kafka.sasl.jaas.config": f'{JAAS}.{module} required username="bridge" password="{password}";'}
+
+
+# The OAUTHBEARER listener and Keycloak, as both bridges reach them.
+OAUTH = {"kafka.bootstrap.servers": "kafka:9096", "kafka.security.protocol": "SASL_PLAINTEXT",
+         "kafka.sasl.mechanism": "OAUTHBEARER"}
+KEYCLOAK = "http://keycloak:8080/realms/kbrs/protocol/openid-connect/token"
+STRIMZI_HANDLER = "io.strimzi.kafka.oauth.client.JaasClientOauthLoginCallbackHandler"
+NATIVE_HANDLER = f"{JAAS}.oauthbearer.OAuthBearerLoginCallbackHandler"
+
+
+def jaas_options(options):
+    return " ".join(f'{k}="{v}"' for k, v in options.items())
+
+
+def strimzi(**options):
+    """Strimzi OAuth library login, with its `oauth.*` options in the JAAS line."""
+    options = {"oauth.token.endpoint.uri": KEYCLOAK, "oauth.username.claim": "preferred_username", **options}
+    return {**OAUTH, "kafka.sasl.login.callback.handler.class": STRIMZI_HANDLER,
+            "kafka.sasl.jaas.config": f"{JAAS}.oauthbearer.OAuthBearerLoginModule required {jaas_options(options)};"}
+
+
+def native(props, **options):
+    """Kafka client login, configured with `sasl.oauthbearer.*` settings."""
+    return {**OAUTH, "kafka.sasl.login.callback.handler.class": NATIVE_HANDLER,
+            "kafka.sasl.oauthbearer.token.endpoint.url": KEYCLOAK,
+            **{f"kafka.{k}": v for k, v in props.items()},
+            "kafka.sasl.jaas.config": f"{JAAS}.oauthbearer.OAuthBearerLoginModule required {jaas_options(options)};"}
+
+
+def java_opts(**props):
+    """System properties for the bridge, as JAVA_OPTS in BRIDGE_ENV ("@" stands for a space)."""
+    return "JAVA_OPTS=" + "@".join(f"-D{k}={v}" for k, v in props.items())
+
+
+def keycloak(*form):
+    """Asks Keycloak for tokens from inside the network, where their issuer is the one the bridges see."""
+    args = [a for f in form for a in ("--data-urlencode", f)]
+    p = subprocess.run(["podman", "run", "--rm", "--network", "kbrs-oauth", PROBE_IMAGE, "curl", "-sf", *args, KEYCLOAK],
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    return json.loads(p.stdout)
+
+
+def client_assertion():
+    """A client assertion for bridge-jwt, signed with its key; Keycloak takes each one once."""
+    b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+    now = int(time.time())
+    claims = {"iss": "bridge-jwt", "sub": "bridge-jwt", "aud": "http://keycloak:8080/realms/kbrs",
+              "iat": now, "exp": now + 600, "jti": str(uuid.uuid4())}
+    signing = f"{b64(json.dumps({'alg': 'RS256', 'typ': 'JWT'}).encode())}.{b64(json.dumps(claims).encode())}"
+    p = subprocess.run(["openssl", "dgst", "-sha256", "-sign", ROOT / "lab/certs/oauth-client.key"],
+                       input=signing.encode(), capture_output=True, check=True)
+    return f"{signing}.{b64(p.stdout)}"
 
 
 HTTPS = {"http.ssl.enable": "true", "http.ssl.certificate.location": "/certs/bridge.crt",
@@ -58,12 +111,13 @@ class Variant(Runner):
             value[methods] = ",".join(sorted(value[methods].split(",")))
         super().record(case, value)
 
-    def start(self, props, wait_ready=True):
-        """(Re)starts the bridge with the shared configuration plus `props`."""
+    def start(self, props, wait_ready=True, env=None):
+        """(Re)starts the bridge with the shared configuration plus `props`, and `env` as BRIDGE_ENV."""
         WORK.mkdir(parents=True, exist_ok=True)
         path = WORK / f"{self.name}.properties"
         path.write_text(BASE + "\n" + "\n".join(f"{k}={v}" for k, v in props.items()) + "\n")
-        p = subprocess.run([ROOT / "lab/stack.sh", "bridge", self.name, path], capture_output=True, text=True)
+        environ = {**os.environ, "BRIDGE_ENV": env} if env else None
+        p = subprocess.run([ROOT / "lab/stack.sh", "bridge", self.name, path], capture_output=True, text=True, env=environ)
         if wait_ready and p.returncode:
             raise RuntimeError(f"{self.name} did not start:\n{p.stderr}")
         self.fresh()
@@ -73,7 +127,8 @@ class Variant(Runner):
         for m in ("SCRAM-SHA-512", "SCRAM-SHA-256"):
             self.cli("kafka-configs.sh", "--alter", "--add-config", f"{m}=[password=bridge-secret]",
                      "--entity-type", "users", "--entity-name", "bridge")
-        for principal in ("User:bridge", "User:CN=client"):
+        for principal in ("User:bridge", "User:CN=client", "User:service-account-bridge", "User:service-account-bridge-jwt",
+                          "User:alice"):
             self.cli("kafka-acls.sh", "--add", "--allow-principal", principal, "--operation", "All",
                      "--resource-pattern-type", "prefixed", "--topic", "cf-", "--group", "ok-")
         self.create_topic("acl", 1)
@@ -228,6 +283,61 @@ class Variant(Runner):
             self.http(f"kafkatls.{case}.produce", "POST", f"/topics/{self.topic('acl')}", {"records": [{"value": "a"}]}, TEXT)
             self.fresh()
             self.http(f"kafkatls.{case}.list", "GET", "/topics")
+
+    def v_oauth(self):
+        """OAUTHBEARER logins against Keycloak, with the Strimzi OAuth library and with the Kafka client's own."""
+        self.secure_setup()
+        secret = {"oauth.client.id": "bridge", "oauth.client.secret": "bridge-secret"}
+        cases = [
+            ("strimzi-secret", strimzi(**secret), None),
+            ("strimzi-secret-https", strimzi(**secret, **{
+                "oauth.token.endpoint.uri": KEYCLOAK.replace("http://keycloak:8080", "https://keycloak:8443"),
+                "oauth.ssl.truststore.type": "PEM", "oauth.ssl.truststore.location": "/certs/ca.crt"}), None),
+            ("strimzi-password", strimzi(**secret, **{"oauth.password.grant.username": "alice",
+                                                      "oauth.password.grant.password": "alice-secret"}), None),
+            ("strimzi-scope-audience", strimzi(**secret, **{"oauth.scope": "profile", "oauth.audience": "account"}), None),
+        ]
+        grant = ("client_id=bridge", "client_secret=bridge-secret")
+        refresh = keycloak("grant_type=password", *grant, "username=alice", "password=alice-secret")["refresh_token"]
+        access = keycloak("grant_type=client_credentials", *grant)["access_token"]
+        cases += [
+            ("strimzi-refresh-token", strimzi(**{"oauth.client.id": "bridge", "oauth.client.secret": "bridge-secret",
+                                                 "oauth.refresh.token": refresh}), None),
+            ("strimzi-access-token", strimzi(**{"oauth.access.token": access}), None),
+            ("strimzi-client-assertion", strimzi(**{"oauth.client.id": "bridge-jwt",
+                                                    "oauth.client.assertion": client_assertion()}), None),
+        ]
+        for case, props, env in cases:
+            self.start(props, env=env)
+            self.round_trip(f"oauth.{case}")
+        # The Kafka client's handler needs jose4j, which the Java bridge image lacks: it never gets ready there.
+        allowed = java_opts(**{"org.apache.kafka.sasl.oauthbearer.allowed.urls": KEYCLOAK})
+        natives = [
+            ("native-secret", native({}, clientId="bridge", clientSecret="bridge-secret"), allowed),
+            ("native-secret-settings", native({"sasl.oauthbearer.client.credentials.client.id": "bridge",
+                                               "sasl.oauthbearer.client.credentials.client.secret": "bridge-secret",
+                                               "sasl.oauthbearer.scope": "profile"}), allowed),
+            ("native-signed-assertion", native({
+                "sasl.oauthbearer.client.credentials.client.id": "bridge-jwt",
+                "sasl.oauthbearer.assertion.private.key.file": "/certs/oauth-client.key",
+                "sasl.oauthbearer.assertion.algorithm": "RS256",
+                "sasl.oauthbearer.assertion.claim.iss": "bridge-jwt", "sasl.oauthbearer.assertion.claim.sub": "bridge-jwt",
+                "sasl.oauthbearer.assertion.claim.aud": "http://keycloak:8080/realms/kbrs",
+                "sasl.oauthbearer.assertion.claim.jti.include": "true"}),
+             java_opts(**{"org.apache.kafka.sasl.oauthbearer.allowed.urls": KEYCLOAK,
+                          "org.apache.kafka.sasl.oauthbearer.allowed.files": "/certs/oauth-client.key"})),
+        ]
+        for case, props, env in natives:
+            ready = self.start(props, wait_ready=False, env=env)
+            self.record(f"oauth.{case}.ready", {"ready": ready})
+            if ready:
+                self.round_trip(f"oauth.{case}")
+        # The token endpoint refuses the login, or the URL is not allowed: Java never listens, Rust does not start.
+        fails = (("wrong-secret", strimzi(**{**secret, "oauth.client.secret": "wrong"}), None),
+                 ("native-url-not-allowed", native({}, clientId="bridge", clientSecret="bridge-secret"), None))
+        for case, props, env in fails:
+            ready = self.start(props, wait_ready=False, env=env)
+            self.record(f"oauth.{case}.ready", {"ready": ready})
 
     def v_acl(self):
         self.secure_setup()

@@ -58,6 +58,7 @@ impl Admin {
             .create_with_context(Refusal::default())
             .map_err(|e| e.to_string())?;
         let client = Arc::new(client);
+        crate::oauth::attach(props, &client)?;
         // Serves error events. Nothing is subscribed, so there are no records to lose.
         let events = Arc::downgrade(&client);
         std::thread::spawn(move || {

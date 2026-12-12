@@ -4,12 +4,16 @@
 #   lab/stack.sh down java|rust
 # Optional environment: BRIDGE_CPUS, BRIDGE_MEM, BRIDGE_CPUSET, KAFKA_CPUSET, BRIDGE_ENV ("K=V K=V"),
 # JAVA_IMAGE, RUST_IMAGE. KAFKA_SECURE=1 adds authorization and two TLS listeners to the broker: 9094 with SASL
-# (users bridge/bridge-secret) and 9095 with client certificates.
+# (users bridge/bridge-secret) and 9095 with client certificates. KAFKA_OAUTH=1 (with KAFKA_SECURE=1) also starts
+# Keycloak, shared by both stacks as http://keycloak:8080 and https://keycloak:8443 (realm kbrs, see lab/oauth), and
+# adds listener 9096 with SASL/OAUTHBEARER, whose principal is the token's preferred_username.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAFKA_IMAGE="${KAFKA_IMAGE:-docker.io/apache/kafka:4.1.0}"
 JAVA_IMAGE="${JAVA_IMAGE:-quay.io/strimzi/kafka-bridge:1.3.0}"
 RUST_IMAGE="${RUST_IMAGE:-localhost/kafka-bridge-rs:latest}"
+KEYCLOAK_IMAGE="${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.4}"
+JWKS=http://keycloak:8080/realms/kbrs/protocol/openid-connect/certs
 
 action="${1:?up|down|bridge}"; impl="${2:?java|rust}"
 props="${3:-$ROOT/lab/config/bridge.properties}"
@@ -26,11 +30,15 @@ esac
 secure=()
 if [ -n "${KAFKA_SECURE:-}" ]; then
   jaas=org.apache.kafka.common.security
+  listeners="PLAINTEXT://:9092,CONTROLLER://:9093,SASLTLS://:9094,MUTUAL://:9095"
+  advertised="PLAINTEXT://kafka:9092,SASLTLS://kafka:9094,MUTUAL://kafka:9095"
+  protocols="CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,SASLTLS:SASL_SSL,MUTUAL:SSL"
+  [ -n "${KAFKA_OAUTH:-}" ] && { listeners+=",OAUTH://:9096"; advertised+=",OAUTH://kafka:9096"; protocols+=",OAUTH:SASL_PLAINTEXT"; }
   secure=(
     -v "$ROOT/lab/certs:/etc/kafka/secrets:ro"
-    -e "KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093,SASLTLS://:9094,MUTUAL://:9095"
-    -e "KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092,SASLTLS://kafka:9094,MUTUAL://kafka:9095"
-    -e "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,SASLTLS:SASL_SSL,MUTUAL:SSL"
+    -e "KAFKA_LISTENERS=$listeners"
+    -e "KAFKA_ADVERTISED_LISTENERS=$advertised"
+    -e "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=$protocols"
     -e "KAFKA_SASL_ENABLED_MECHANISMS=SCRAM-SHA-512,SCRAM-SHA-256,PLAIN"
     -e "KAFKA_LISTENER_NAME_SASLTLS_SCRAM___SHA___512_SASL_JAAS_CONFIG=$jaas.scram.ScramLoginModule required;"
     -e "KAFKA_LISTENER_NAME_SASLTLS_SCRAM___SHA___256_SASL_JAAS_CONFIG=$jaas.scram.ScramLoginModule required;"
@@ -41,10 +49,51 @@ if [ -n "${KAFKA_SECURE:-}" ]; then
     -e KAFKA_AUTHORIZER_CLASS_NAME=org.apache.kafka.metadata.authorizer.StandardAuthorizer
     -e KAFKA_SUPER_USERS=User:ANONYMOUS
   )
+  if [ -n "${KAFKA_OAUTH:-}" ]; then
+    secure+=(
+      -e KAFKA_LISTENER_NAME_OAUTH_SASL_ENABLED_MECHANISMS=OAUTHBEARER
+      -e "KAFKA_LISTENER_NAME_OAUTH_OAUTHBEARER_SASL_JAAS_CONFIG=$jaas.oauthbearer.OAuthBearerLoginModule required;"
+      -e "KAFKA_LISTENER_NAME_OAUTH_OAUTHBEARER_SASL_SERVER_CALLBACK_HANDLER_CLASS=$jaas.oauthbearer.OAuthBearerValidatorCallbackHandler"
+      -e "KAFKA_SASL_OAUTHBEARER_JWKS_ENDPOINT_URL=$JWKS"
+      -e KAFKA_SASL_OAUTHBEARER_SUB_CLAIM_NAME=preferred_username
+      -e "KAFKA_OPTS=-Dorg.apache.kafka.sasl.oauthbearer.allowed.urls=$JWKS"
+    )
+  fi
 fi
+
+# One Keycloak for both stacks, on a network of its own and joined to each stack's network.
+start_keycloak() {
+  podman network exists kbrs-oauth || podman network create kbrs-oauth >/dev/null
+  if ! podman container exists kbrs-keycloak; then
+    mkdir -p "$ROOT/target/keycloak"
+    cert="$(grep -v -- ----- "$ROOT/lab/certs/oauth-client.crt" | tr -d '\n')"
+    sed "s|@CLIENT_CERT@|$cert|" "$ROOT/lab/oauth/realm.json" > "$ROOT/target/keycloak/kbrs-realm.json"
+    podman run -d --name kbrs-keycloak --network kbrs-oauth --network-alias keycloak \
+      -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin \
+      -v "$ROOT/target/keycloak:/opt/keycloak/data/import:ro" -v "$ROOT/lab/certs:/certs:ro" \
+      "$KEYCLOAK_IMAGE" start-dev --import-realm --https-certificate-file=/certs/keycloak.crt \
+      --https-certificate-key-file=/certs/keycloak.key >/dev/null
+  fi
+  for _ in $(seq 1 120); do
+    podman logs kbrs-keycloak 2>&1 | grep "started in" >/dev/null && break
+    sleep 1
+  done
+  podman logs kbrs-keycloak 2>&1 | grep "started in" >/dev/null || { echo "Keycloak did not start" >&2; podman logs --tail 30 kbrs-keycloak >&2; return 1; }
+  podman network connect --alias keycloak "$net" kbrs-keycloak 2>/dev/null || true
+}
+
+stop_keycloak() {
+  podman container exists kbrs-keycloak || return 0
+  podman network disconnect -f "$net" kbrs-keycloak >/dev/null 2>&1 || true
+  local nets; nets="$(podman inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' kbrs-keycloak)"
+  if [ "$(echo $nets)" = kbrs-oauth ]; then
+    podman rm -f kbrs-keycloak >/dev/null; podman network rm -f kbrs-oauth >/dev/null 2>&1 || true
+  fi
+}
 
 start_kafka() {
   podman network exists "$net" || podman network create "$net" >/dev/null
+  [ -n "${KAFKA_OAUTH:-}" ] && start_keycloak
   podman container exists "$kafka" && return 0
   podman run -d --name "$kafka" --network "$net" --network-alias kafka \
     ${KAFKA_CPUSET:+--cpuset-cpus "$KAFKA_CPUSET"} --memory 2g \
@@ -87,6 +136,6 @@ start_bridge() {
 case "$action" in
   up) start_kafka; start_bridge; echo "$impl up: api=http://localhost:$api management=http://localhost:$mgmt" ;;
   bridge) start_bridge ;;
-  down) podman rm -f "$bridge" "$kafka" >/dev/null 2>&1 || true; podman network rm -f "$net" >/dev/null 2>&1 || true ;;
+  down) podman rm -f "$bridge" "$kafka" >/dev/null 2>&1 || true; stop_keycloak; podman network rm -f "$net" >/dev/null 2>&1 || true ;;
   *) echo "unknown action: $action" >&2; exit 2 ;;
 esac

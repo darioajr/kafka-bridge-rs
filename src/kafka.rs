@@ -126,18 +126,23 @@ pub fn client_config(role: Role, props: &Props) -> Result<ClientConfig, String> 
                 c.set("security.protocol", value.to_ascii_lowercase());
             }
             "sasl.mechanism" => {
-                if !matches!(value, "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512") {
+                if !matches!(value, "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512" | "OAUTHBEARER") {
                     return Err(format!(
-                        "sasl.mechanism {value} is not supported (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512)"
+                        "sasl.mechanism {value} is not supported (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER)"
                     ));
                 }
                 c.set("sasl.mechanisms", value);
             }
+            // OAUTHBEARER logins are set up by the oauth module.
+            "sasl.jaas.config" if props.get("sasl.mechanism").is_some_and(|m| m.trim() == "OAUTHBEARER") => {}
             "sasl.jaas.config" => {
                 let (user, password) = parse_jaas(value)
                     .ok_or("sasl.jaas.config: only login modules with username and password are supported")?;
                 c.set("sasl.username", user).set("sasl.password", password);
             }
+            k if k == "sasl.login.callback.handler.class"
+                || k.starts_with("sasl.oauthbearer.")
+                || k.starts_with("sasl.login.") => {}
             "ssl.cipher.suites" => {
                 if let Some(list) = crate::openssl::cipher_list(props)? {
                     c.set(key, list);
@@ -183,6 +188,7 @@ pub fn client_config(role: Role, props: &Props) -> Result<ClientConfig, String> 
         }
     }
     ssl_stores(&mut c, props)?;
+    crate::oauth::configure(&mut c, props)?;
     if role == Role::Consumer {
         c.set(
             "auto.offset.reset",
@@ -243,25 +249,8 @@ pub fn millis(props: &Props, key: &str, default: i64) -> Result<Duration, String
 
 /// Extracts `username` and `password` from a JAAS login module line.
 fn parse_jaas(jaas: &str) -> Option<(String, String)> {
-    let option = |name: &str| {
-        let start = jaas.match_indices(name).map(|(i, _)| i).find(|i| {
-            *i > 0 && jaas[..*i].ends_with(char::is_whitespace) && jaas[i + name.len()..].trim_start().starts_with('=')
-        })?;
-        let rest = jaas[start + name.len()..].trim_start()[1..].trim_start();
-        let quote = rest.chars().next().filter(|c| matches!(c, '"' | '\''));
-        let mut out = String::new();
-        let mut chars = rest.chars().skip(usize::from(quote.is_some()));
-        while let Some(c) = chars.next() {
-            match (c, quote) {
-                ('\\', Some(_)) => out.extend(chars.next()),
-                (c, Some(q)) if c == q => return Some(out),
-                (c, None) if c.is_whitespace() || c == ';' => return Some(out),
-                (c, _) => out.push(c),
-            }
-        }
-        quote.is_none().then_some(out)
-    };
-    Some((option("username")?, option("password")?))
+    let jaas = crate::jaas::parse(jaas).ok()?;
+    Some((jaas.get("username")?.to_owned(), jaas.get("password")?.to_owned()))
 }
 
 /// Topics the Java client reports as internal.
@@ -467,7 +456,7 @@ mod tests {
         assert_eq!(c.get("sasl.username"), Some("u"));
         assert_eq!(c.get("ssl.ca.pem"), Some("CA"));
         assert_eq!(c.get("ssl.endpoint.identification.algorithm"), Some("none"));
-        assert!(client_config(Role::Admin, &props(&[("sasl.mechanism", "OAUTHBEARER")])).is_err());
+        assert!(client_config(Role::Admin, &props(&[("sasl.mechanism", "GSSAPI")])).is_err());
         assert!(client_config(Role::Admin, &props(&[("ssl.truststore.location", "/x.jks")])).is_err());
     }
 }

@@ -266,7 +266,7 @@ struct Pattern {
 }
 
 pub struct Consumer {
-    client: Client,
+    client: Arc<Client>,
     shared: Arc<Shared>,
     mode: Mode,
     /// Whether the Kafka client has a subscription or assignment.
@@ -331,6 +331,8 @@ impl Consumer {
             .map_err(invalid)?
             .create_with_context(Context(shared.clone()))
             .map_err(|e: KafkaError| (422, e.to_string()))?;
+        let client = Arc::new(client);
+        crate::oauth::attach(&props, &client).map_err(invalid)?;
         Ok(Consumer {
             client,
             shared,

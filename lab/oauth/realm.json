@@ -1,0 +1,38 @@
+{
+  "realm": "kbrs",
+  "enabled": true,
+  "sslRequired": "none",
+  "accessTokenLifespan": 300,
+  "clients": [
+    {
+      "clientId": "bridge",
+      "secret": "bridge-secret",
+      "publicClient": false,
+      "standardFlowEnabled": false,
+      "serviceAccountsEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "clientAuthenticatorType": "client-secret"
+    },
+    {
+      "clientId": "bridge-jwt",
+      "publicClient": false,
+      "standardFlowEnabled": false,
+      "serviceAccountsEnabled": true,
+      "clientAuthenticatorType": "client-jwt",
+      "attributes": {"jwt.credential.certificate": "@CLIENT_CERT@"}
+    }
+  ],
+  "users": [
+    {"username": "service-account-bridge", "enabled": true, "serviceAccountClientId": "bridge"},
+    {"username": "service-account-bridge-jwt", "enabled": true, "serviceAccountClientId": "bridge-jwt"},
+    {
+      "username": "alice",
+      "enabled": true,
+      "email": "alice@example.com",
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "Lab",
+      "credentials": [{"type": "password", "value": "alice-secret", "temporary": false}]
+    }
+  ]
+}

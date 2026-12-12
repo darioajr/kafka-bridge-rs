@@ -39,8 +39,8 @@ lab/dev.sh cargo clippy --all-targets
 
 conformance/run.py                          # both stacks must be up
 
-lab/certs.sh                                # configuration variants need a secured broker
-for i in java rust; do lab/stack.sh down $i; KAFKA_SECURE=1 lab/stack.sh up $i; done
+lab/certs.sh                                # configuration variants need a secured broker and Keycloak
+for i in java rust; do lab/stack.sh down $i; KAFKA_SECURE=1 KAFKA_OAUTH=1 lab/stack.sh up $i; done
 conformance/variants.py
 
 bench/all.sh                                # more than three hours; stops and starts the stacks itself

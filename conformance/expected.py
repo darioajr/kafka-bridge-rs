@@ -11,5 +11,8 @@ ACCEPTED = {
     "httpstls.groups-p384.tls13.x25519": "both refuse a TLS 1.3 client without a common group; the JDK sends unexpected_message, rustls handshake_failure",
     "httpstls.groups-space.tls13.x25519": "both refuse a TLS 1.3 client without a common group; the JDK sends unexpected_message, rustls handshake_failure",
     "httpstls.unknown-suite.ready": "an unknown cipher suite stops the start; Java starts and fails every handshake",
+    "oauth.native-secret.ready": "the Kafka client's own OAuth login handler needs jose4j, which the Java bridge image lacks; it works here",
+    "oauth.native-secret-settings.ready": "the Kafka client's own OAuth login handler needs jose4j, which the Java bridge image lacks; it works here",
+    "oauth.native-signed-assertion.ready": "the Kafka client's own OAuth login handler needs jose4j, which the Java bridge image lacks; it works here",
     "shutdown.exit": "0 after a clean stop; the JVM always exits with 143 on SIGTERM",
 }

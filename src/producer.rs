@@ -105,10 +105,12 @@ pub struct Producer {
 impl Producer {
     pub fn new(props: &Props, metrics: Option<Arc<Metrics>>) -> Result<Self, String> {
         let config = kafka::client_config(Role::Producer, props)?;
-        let inner =
+        let inner: ThreadedProducer<Context> =
             config.create_with_context(Context { metrics, refusal: Refusal::default() }).map_err(|e| e.to_string())?;
+        let inner = Arc::new(inner);
+        crate::oauth::attach(props, &inner)?;
         Ok(Producer {
-            inner: Arc::new(inner),
+            inner,
             topics: Mutex::default(),
             max_block: kafka::millis(props, "max.block.ms", 60_000)?,
             metadata_max_age: kafka::millis(props, "metadata.max.age.ms", 300_000)?,

@@ -22,6 +22,10 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
   Kafka over TLS with SCRAM-SHA-512, SCRAM-SHA-256, PLAIN and client certificates, `ssl.enabled.protocols`,
   `ssl.protocol` and `ssl.cipher.suites` of the Kafka clients, including combinations that leave nothing to
   negotiate, wrong password, denied topics and groups, and SIGTERM with a request in progress.
+  OAUTHBEARER against Keycloak with the Strimzi OAuth library: client secret over HTTP and HTTPS, password grant,
+  scope and audience, refresh token, fixed access token, client assertion, and a wrong secret; and with the Kafka
+  client's own handler: client secret in the JAAS options or in settings, a signed client assertion, and a token
+  endpoint missing from `org.apache.kafka.sasl.oauthbearer.allowed.urls`.
 
 With tracing on, both bridges produce spans with the same names, kinds and parents, and add `traceparent` to records. That was
 compared by hand. The only attribute missing in Rust is `messaging.client_id`.
@@ -37,12 +41,17 @@ compared by hand. The only attribute missing in Rust is `messaging.client_id`.
 | Exit code after SIGTERM | 143 | 0 |
 | Unknown name in `http.ssl.enabled.cipher.suites` | Starts, then fails every TLS handshake | Refuses to start |
 | TLS 1.3 client without a group in common | Alert `unexpected_message` | Alert `handshake_failure` |
+| `sasl.login.callback.handler.class` set to Kafka's `OAuthBearerLoginCallbackHandler` | Never ready: the image lacks jose4j, which the handler needs (`NoClassDefFoundError`) | Works |
 
 ## Not supported
 
 The bridge refuses to start with these settings, rather than ignoring them, except where noted:
 
-- `OAUTHBEARER` and Kerberos login for Kafka. Only PLAIN and SCRAM are accepted.
+- Kerberos (`GSSAPI`) login for Kafka. PLAIN, SCRAM and OAUTHBEARER are accepted.
+- For OAUTHBEARER: login handlers other than the Strimzi OAuth library's `JaasClientOauthLoginCallbackHandler` and
+  Kafka's `OAuthBearerLoginCallbackHandler` (none set means unsecured tokens, as in Kafka); JKS and PKCS#12
+  truststores for the token endpoint; Kafka's `sasl.oauthbearer.assertion.template.file`, `jwt.retriever.class`
+  other than its own, and `BrokerJwtValidator` on the client.
 - JKS stores and PKCS#12 truststores. PEM files and PKCS#12 keystores work.
 - Kafka config providers other than environment, file, directory, Kubernetes Secret and Kubernetes ConfigMap.
 - `auto.offset.reset=by_duration:…`: creating the consumer fails with 422.
@@ -59,6 +68,13 @@ Other limits:
   but not x448, secp521r1 or ffdhe. Others in the lists are skipped with a warning; if nothing is left, the bridge does
   not start. As in Java, the server's order of cipher suites decides: the JDK's order by default, otherwise that of
   the Java bridge, which keeps the list in a hash set. The client's order of groups decides.
+- An OAuth login that fails when a Kafka client is created stops the start. Java keeps running without listening and
+  never gets ready. A token is renewed before it expires, as the Java client does (`sasl.login.refresh.*`); a failed
+  renewal is retried every 10 seconds. Clients with the same login settings share one token.
+- `oauth.username.claim` and `oauth.fallback.username.claim` take a claim name; a JsonPath is not supported (`sub`
+  is used with a warning).
+- Java system properties such as `org.apache.kafka.sasl.oauthbearer.allowed.urls` are read as `-Dkey=value` from
+  `JAVA_OPTS` and `STRIMZI_JAVA_SYSTEM_PROPERTIES`, which the operator sets from `jvmOptions.javaSystemProperties`.
 - JSON may be nested 128 levels deep.
 - Metrics have the names of the Java bridge where the quantity is the same, but Kafka client metrics (`kafka_*`) do
   not exist, and response times are a histogram instead of a summary.
@@ -73,7 +89,7 @@ offsets are the same.
 | Resource field | Support |
 |---|---|
 | `tls`, `authentication` types `tls`, `scram-sha-256`, `scram-sha-512`, `plain` | Yes. Certificates and passwords are read from Secrets through the Kubernetes API, like the Java bridge does |
-| `authentication` type `custom` | Only with PLAIN or SCRAM; no OAuth and no Kerberos |
+| `authentication` type `custom` | With PLAIN, SCRAM or OAUTHBEARER; no Kerberos |
 | `http`, `http.cors`, `http.tls` | Yes, with the cipher suites and groups listed above |
 | `producer`, `consumer`, `adminClient`, `rack`, `template`, `resources`, probes | Yes, with the Kafka settings listed above |
 | `logging` | One level for everything: `logger.bridge.level`, or else `rootLogger.level`. A change applies after a restart |
