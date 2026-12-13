@@ -32,17 +32,15 @@ impl Trust {
         let key = |k: &str| format!("{prefix}{k}");
         let certificates = match (get(&key("truststore.certificates")), get(&key("truststore.location"))) {
             (Some(pem), _) => Some(pem),
-            (None, Some(path)) => match get(&key("truststore.type")).as_deref() {
-                Some(t) if t.eq_ignore_ascii_case("PEM") => Some(
+            (None, Some(path)) => match get(&key("truststore.type")) {
+                Some(t) if t.trim().eq_ignore_ascii_case("PEM") => Some(
                     std::fs::read_to_string(&path)
                         .map_err(|e| format!("{}: cannot read {path}: {e}", key("truststore.location")))?,
                 ),
-                other => {
-                    return Err(format!(
-                        "{} {} is not supported, use PEM",
-                        key("truststore.type"),
-                        other.unwrap_or("JKS")
-                    ));
+                kind => {
+                    let kind = kind.unwrap_or_else(|| "JKS".into());
+                    let password = get(&key("truststore.password"));
+                    Some(crate::stores::load(&path, kind.trim(), password.as_deref(), None)?.trusted_pem())
                 }
             },
             (None, None) => None,

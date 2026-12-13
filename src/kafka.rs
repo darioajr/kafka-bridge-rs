@@ -209,32 +209,39 @@ pub fn client_config(role: Role, props: &Props) -> Result<ClientConfig, String> 
 
 fn ssl_stores(c: &mut ClientConfig, props: &Props) -> Result<(), String> {
     let get = |k: &str| props.get(k).map(String::as_str);
+    // Java's default store type.
+    let kind = |k: &str| get(k).map_or("JKS", str::trim);
     if let Some(pem) = get("ssl.truststore.certificates") {
         c.set("ssl.ca.pem", pem);
     } else if let Some(path) = get("ssl.truststore.location") {
-        match get("ssl.truststore.type") {
-            Some("PEM") => c.set("ssl.ca.location", path),
-            other => {
-                return Err(format!("ssl.truststore.type {} is not supported, use PEM", other.unwrap_or("JKS")));
-            }
-        };
+        if kind("ssl.truststore.type").eq_ignore_ascii_case("PEM") {
+            c.set("ssl.ca.location", path);
+        } else {
+            let store = crate::stores::load(path, kind("ssl.truststore.type"), get("ssl.truststore.password"), None)?;
+            c.set("ssl.ca.pem", store.trusted_pem());
+        }
     }
     if let (Some(chain), Some(key)) = (get("ssl.keystore.certificate.chain"), get("ssl.keystore.key")) {
         c.set("ssl.certificate.pem", chain).set("ssl.key.pem", key);
     } else if let Some(path) = get("ssl.keystore.location") {
-        match get("ssl.keystore.type") {
+        if kind("ssl.keystore.type").eq_ignore_ascii_case("PEM") {
             // A PEM key store holds the private key followed by the certificate chain.
-            Some("PEM") => c.set("ssl.certificate.location", path).set("ssl.key.location", path),
-            Some("PKCS12") => c
-                .set("ssl.keystore.location", path)
-                .set("ssl.keystore.password", get("ssl.keystore.password").unwrap_or_default()),
-            other => {
-                return Err(format!(
-                    "ssl.keystore.type {} is not supported, use PEM or PKCS12",
-                    other.unwrap_or("JKS")
-                ));
-            }
-        };
+            c.set("ssl.certificate.location", path).set("ssl.key.location", path);
+        } else {
+            let store = crate::stores::load(
+                path,
+                kind("ssl.keystore.type"),
+                get("ssl.keystore.password"),
+                get("ssl.key.password"),
+            )?;
+            let Some(entry) = store.keys.first() else {
+                return Err(format!("ssl.keystore.location {path}: no private key in the key store"));
+            };
+            let chain: String = entry.chain.iter().map(|c| crate::stores::pem("CERTIFICATE", c)).collect();
+            c.set("ssl.certificate.pem", chain).set("ssl.key.pem", crate::stores::pem("PRIVATE KEY", &entry.key));
+            // The key is decrypted already.
+            c.remove("ssl.key.password");
+        }
     }
     Ok(())
 }
@@ -457,6 +464,6 @@ mod tests {
         assert_eq!(c.get("ssl.ca.pem"), Some("CA"));
         assert_eq!(c.get("ssl.endpoint.identification.algorithm"), Some("none"));
         assert!(client_config(Role::Admin, &props(&[("sasl.mechanism", "GSSAPI")])).is_err());
-        assert!(client_config(Role::Admin, &props(&[("ssl.truststore.location", "/x.jks")])).is_err());
+        assert!(client_config(Role::Admin, &props(&[("ssl.truststore.location", "/missing.jks")])).is_err());
     }
 }

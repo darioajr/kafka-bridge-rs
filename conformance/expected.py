@@ -14,5 +14,12 @@ ACCEPTED = {
     "oauth.native-secret.ready": "the Kafka client's own OAuth login handler needs jose4j, which the Java bridge image lacks; it works here",
     "oauth.native-secret-settings.ready": "the Kafka client's own OAuth login handler needs jose4j, which the Java bridge image lacks; it works here",
     "oauth.native-signed-assertion.ready": "the Kafka client's own OAuth login handler needs jose4j, which the Java bridge image lacks; it works here",
+    "stores.trust-p12-no-password.ready": "a PKCS12 trust store without its password stops the start; Java starts without any of its encrypted certificates and every Kafka request fails",
+    "stores.trust-p12-no-password.produce": "a PKCS12 trust store without its password stops the start; Java starts without any of its encrypted certificates and every Kafka request fails",
+    "stores.trust-p12-no-password.create": "a PKCS12 trust store without its password stops the start; Java starts without any of its encrypted certificates and every Kafka request fails",
+    "stores.trust-p12-no-password.subscribe": "a PKCS12 trust store without its password stops the start; Java starts without any of its encrypted certificates and every Kafka request fails",
+    "stores.trust-p12-no-password.poll": "a PKCS12 trust store without its password stops the start; Java starts without any of its encrypted certificates and every Kafka request fails",
+    "stores.trust-p12-no-password.commit": "a PKCS12 trust store without its password stops the start; Java starts without any of its encrypted certificates and every Kafka request fails",
+    "stores.trust-p12-no-password.delete": "a PKCS12 trust store without its password stops the start; Java starts without any of its encrypted certificates and every Kafka request fails",
     "shutdown.exit": "0 after a clean stop; the JVM always exits with 143 on SIGTERM",
 }

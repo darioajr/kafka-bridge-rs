@@ -26,6 +26,9 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
   scope and audience, refresh token, fixed access token, client assertion, and a wrong secret; and with the Kafka
   client's own handler: client secret in the JAAS options or in settings, a signed client assertion, and a token
   endpoint missing from `org.apache.kafka.sasl.oauthbearer.allowed.urls`.
+  JKS and PKCS#12 key and trust stores written by keytool and OpenSSL, including PKCS#12 with the RC2 encryption of
+  older JDKs, stores of one type named as the other, no trust store password, and wrong store or key passwords; also
+  as trust store of the OAuth token endpoint.
 
 With tracing on, both bridges produce spans with the same names, kinds and parents, and add `traceparent` to records. That was
 compared by hand. The only attribute missing in Rust is `messaging.client_id`.
@@ -41,6 +44,7 @@ compared by hand. The only attribute missing in Rust is `messaging.client_id`.
 | Exit code after SIGTERM | 143 | 0 |
 | Unknown name in `http.ssl.enabled.cipher.suites` | Starts, then fails every TLS handshake | Refuses to start |
 | TLS 1.3 client without a group in common | Alert `unexpected_message` | Alert `handshake_failure` |
+| PKCS#12 trust store without `ssl.truststore.password` | Starts without any of its certificates, which are encrypted; every Kafka request fails | Refuses to start |
 | `sasl.login.callback.handler.class` set to Kafka's `OAuthBearerLoginCallbackHandler` | Never ready: the image lacks jose4j, which the handler needs (`NoClassDefFoundError`) | Works |
 
 ## Not supported
@@ -49,10 +53,9 @@ The bridge refuses to start with these settings, rather than ignoring them, exce
 
 - Kerberos (`GSSAPI`) login for Kafka. PLAIN, SCRAM and OAUTHBEARER are accepted.
 - For OAUTHBEARER: login handlers other than the Strimzi OAuth library's `JaasClientOauthLoginCallbackHandler` and
-  Kafka's `OAuthBearerLoginCallbackHandler` (none set means unsecured tokens, as in Kafka); JKS and PKCS#12
-  truststores for the token endpoint; Kafka's `sasl.oauthbearer.assertion.template.file`, `jwt.retriever.class`
+  Kafka's `OAuthBearerLoginCallbackHandler` (none set means unsecured tokens, as in Kafka); Kafka's `sasl.oauthbearer.assertion.template.file`, `jwt.retriever.class`
   other than its own, and `BrokerJwtValidator` on the client.
-- JKS stores and PKCS#12 truststores. PEM files and PKCS#12 keystores work.
+- JCEKS key stores. JKS, PKCS#12 and PEM work.
 - Kafka config providers other than environment, file, directory, Kubernetes Secret and Kubernetes ConfigMap.
 - `auto.offset.reset=by_duration:…`: creating the consumer fails with 422.
 - Kafka client settings without a librdkafka equivalent are ignored with a warning in the log.
@@ -75,6 +78,7 @@ Other limits:
   is used with a warning).
 - Java system properties such as `org.apache.kafka.sasl.oauthbearer.allowed.urls` are read as `-Dkey=value` from
   `JAVA_OPTS` and `STRIMZI_JAVA_SYSTEM_PROPERTIES`, which the operator sets from `jvmOptions.javaSystemProperties`.
+- From a key store with several private keys, the first is used. Java picks one that suits the server.
 - JSON may be nested 128 levels deep.
 - Metrics have the names of the Java bridge where the quantity is the same, but Kafka client metrics (`kafka_*`) do
   not exist, and response times are a histogram instead of a summary.

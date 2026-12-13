@@ -14,6 +14,7 @@ mod openssl;
 mod producer;
 mod records;
 mod schema;
+mod stores;
 mod telemetry;
 mod tls;
 

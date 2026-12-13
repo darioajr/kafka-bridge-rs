@@ -340,6 +340,55 @@ class Variant(Runner):
             ready = self.start(props, wait_ready=False, env=env)
             self.record(f"oauth.{case}.ready", {"ready": ready})
 
+    def v_stores(self):
+        """Java key and trust stores (JKS, PKCS#12) for the Kafka clients and the OAuth token endpoint."""
+        self.secure_setup()
+        trust = lambda kind, path, password="trust-pw": {
+            "kafka.ssl.truststore.location": f"/certs/{path}",
+            **({"kafka.ssl.truststore.type": kind} if kind else {}),
+            **({"kafka.ssl.truststore.password": password} if password else {})}
+        scram = {k: v for k, v in sasl("SCRAM-SHA-512").items() if not k.startswith("kafka.ssl.truststore.")}
+        mtls = {"kafka.bootstrap.servers": "kafka:9095", "kafka.security.protocol": "SSL", **trust("JKS", "truststore.jks")}
+        key = lambda kind, path, key_password=None: {
+            "kafka.ssl.keystore.type": kind, "kafka.ssl.keystore.location": f"/certs/{path}",
+            "kafka.ssl.keystore.password": "store-pw",
+            **({"kafka.ssl.key.password": key_password} if key_password else {})}
+        https = lambda kind, path: strimzi(**{
+            "oauth.client.id": "bridge", "oauth.client.secret": "bridge-secret",
+            "oauth.token.endpoint.uri": KEYCLOAK.replace("http://keycloak:8080", "https://keycloak:8443"),
+            "oauth.ssl.truststore.type": kind, "oauth.ssl.truststore.location": f"/certs/{path}",
+            "oauth.ssl.truststore.password": "trust-pw"})
+        works = (("trust-jks", {**scram, **trust("JKS", "truststore.jks")}),
+                 ("trust-p12", {**scram, **trust("PKCS12", "truststore.p12")}),
+                 ("trust-jks-default-type", {**scram, **trust(None, "truststore.jks")}),
+                 ("trust-jks-no-password", {**scram, **trust("JKS", "truststore.jks", None)}),
+                 ("trust-p12-as-jks", {**scram, **trust("JKS", "truststore.p12")}),
+                 ("trust-jks-as-p12", {**scram, **trust("PKCS12", "truststore.jks")}),
+                 ("key-jks", {**mtls, **key("JKS", "client.jks", "key-pw")}),
+                 ("key-p12", {**mtls, **key("PKCS12", "client.p12")}),
+                 ("key-p12-legacy", {**mtls, **key("PKCS12", "client-legacy.p12")}),
+                 ("key-p12-as-jks", {**mtls, **key("JKS", "client.p12")}),
+                 ("oauth-trust-jks", https("JKS", "truststore.jks")),
+                 ("oauth-trust-p12", https("PKCS12", "truststore.p12")))
+        for case, props in works:
+            self.start(props)
+            self.round_trip(f"stores.{case}")
+        fails = (("trust-wrong-password", {**scram, **trust("JKS", "truststore.jks", "wrong")}),
+                 ("trust-p12-wrong-password", {**scram, **trust("PKCS12", "truststore.p12", "wrong")}),
+                 ("trust-p12-no-password", {**scram, **trust("PKCS12", "truststore.p12", None)}),
+                 ("trust-pem-as-jks", {**scram, **trust("JKS", "ca.crt")}),
+                 ("key-wrong-key-password", {**mtls, **key("JKS", "client.jks", "wrong")}),
+                 ("key-jks-without-key-password", {**mtls, **key("JKS", "client.jks")}),
+                 ("key-p12-wrong-password", {**mtls, **key("PKCS12", "client.p12"), "kafka.ssl.keystore.password": "x"}),
+                 ("oauth-trust-wrong-password", {**https("JKS", "truststore.jks"),
+                                                 "kafka.sasl.jaas.config": https("JKS", "truststore.jks")[
+                                                     "kafka.sasl.jaas.config"].replace('"trust-pw"', '"wrong"')}))
+        for case, props in fails:
+            ready = self.start(props, wait_ready=False)
+            self.record(f"stores.{case}.ready", {"ready": ready})
+            if ready:
+                self.round_trip(f"stores.{case}")
+
     def v_acl(self):
         self.secure_setup()
         self.start(sasl("SCRAM-SHA-512"))
