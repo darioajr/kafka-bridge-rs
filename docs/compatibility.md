@@ -8,7 +8,7 @@ configuration file as the Rust bridge. Each bridge has its own network and broke
 | Suite | Checks | Identical | Accepted | Unexplained |
 |---|---:|---:|---:|---:|
 | `conformance/run.py` | 349 | 343 | 6 | 0 |
-| `conformance/variants.py` | 149 | 144 | 5 | 0 |
+| `conformance/variants.py` | 196 | 188 | 8 | 0 |
 
 A check compares status code, content type and body byte for byte. Only UUIDs, the current time and the order of
 lists that Java returns in hash order are normalized. Side effects (records with partition, offset, headers and

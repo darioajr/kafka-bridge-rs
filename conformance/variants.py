@@ -70,10 +70,11 @@ def keycloak(*form):
     return json.loads(p.stdout)
 
 
-def client_assertion():
-    """A client assertion for bridge-jwt, signed with its key; Keycloak takes each one once."""
+def client_assertion(container):
+    """A client assertion for bridge-jwt, signed with its key; Keycloak takes each one once. Its times come from the
+    clock of the containers, which may differ from this machine's when the podman VM has slept."""
     b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
-    now = int(time.time())
+    now = int(subprocess.run(["podman", "exec", container, "date", "+%s"], capture_output=True, text=True, check=True).stdout)
     claims = {"iss": "bridge-jwt", "sub": "bridge-jwt", "aud": "http://keycloak:8080/realms/kbrs",
               "iat": now, "exp": now + 600, "jti": str(uuid.uuid4())}
     signing = f"{b64(json.dumps({'alg': 'RS256', 'typ': 'JWT'}).encode())}.{b64(json.dumps(claims).encode())}"
@@ -305,7 +306,7 @@ class Variant(Runner):
                                                  "oauth.refresh.token": refresh}), None),
             ("strimzi-access-token", strimzi(**{"oauth.access.token": access}), None),
             ("strimzi-client-assertion", strimzi(**{"oauth.client.id": "bridge-jwt",
-                                                    "oauth.client.assertion": client_assertion()}), None),
+                                                    "oauth.client.assertion": client_assertion(self.t["kafka"])}), None),
         ]
         for case, props, env in cases:
             self.start(props, env=env)
