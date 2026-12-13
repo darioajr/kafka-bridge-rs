@@ -55,7 +55,6 @@ const SAME: &[&str] = &[
     "reconnect.backoff.max.ms",
     "connections.max.idle.ms",
     "metadata.max.age.ms",
-    "sasl.kerberos.service.name",
     "ssl.key.password",
 ];
 
@@ -116,6 +115,7 @@ pub fn client_config(role: Role, props: &Props) -> Result<ClientConfig, String> 
         }
     }
 
+    let mechanism = props.get("sasl.mechanism").map(|m| m.trim());
     for (key, value) in props {
         let value = value.trim();
         match key.as_str() {
@@ -129,20 +129,22 @@ pub fn client_config(role: Role, props: &Props) -> Result<ClientConfig, String> 
                 c.set("security.protocol", value.to_ascii_lowercase());
             }
             "sasl.mechanism" => {
-                if !matches!(value, "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512" | "OAUTHBEARER") {
+                if !matches!(value, "GSSAPI" | "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512" | "OAUTHBEARER") {
                     return Err(format!(
-                        "sasl.mechanism {value} is not supported (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER)"
+                        "sasl.mechanism {value} is not supported (GSSAPI, PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER)"
                     ));
                 }
                 c.set("sasl.mechanisms", value);
             }
-            // OAUTHBEARER logins are set up by the oauth module.
-            "sasl.jaas.config" if props.get("sasl.mechanism").is_some_and(|m| m.trim() == "OAUTHBEARER") => {}
+            // OAUTHBEARER and GSSAPI logins are set up by the oauth and kerberos modules.
+            "sasl.jaas.config" if matches!(mechanism, Some("OAUTHBEARER" | "GSSAPI")) => {}
             "sasl.jaas.config" => {
                 let (user, password) = parse_jaas(value)
                     .ok_or("sasl.jaas.config: only login modules with username and password are supported")?;
                 c.set("sasl.username", user).set("sasl.password", password);
             }
+            k if k.starts_with("sasl.kerberos.") && mechanism != Some("GSSAPI") => {}
+            "sasl.kerberos.service.name" | "sasl.kerberos.kinit.cmd" | "sasl.kerberos.min.time.before.relogin" => {}
             k if k == "sasl.login.callback.handler.class"
                 || k.starts_with("sasl.oauthbearer.")
                 || k.starts_with("sasl.login.") => {}
@@ -192,6 +194,9 @@ pub fn client_config(role: Role, props: &Props) -> Result<ClientConfig, String> 
     }
     ssl_stores(&mut c, props)?;
     crate::oauth::configure(&mut c, props)?;
+    if mechanism == Some("GSSAPI") {
+        crate::kerberos::configure(&mut c, props)?;
+    }
     if role == Role::Consumer {
         c.set(
             "auto.offset.reset",
@@ -521,6 +526,22 @@ mod tests {
         assert_eq!(c.get("ssl.ca.pem"), Some("CA"));
         assert_eq!(c.get("ssl.endpoint.identification.algorithm"), Some("none"));
         assert!(client_config(Role::Admin, &props(&[("sasl.mechanism", "GSSAPI")])).is_err());
+        assert!(client_config(Role::Admin, &props(&[("sasl.mechanism", "NTLM")])).is_err());
+        let krb5 =
+            "com.sun.security.auth.module.Krb5LoginModule required useKeyTab=true keyTab=\"/k\" principal=\"p\";";
+        let c = client_config(
+            Role::Admin,
+            &props(&[
+                ("sasl.mechanism", "GSSAPI"),
+                ("sasl.jaas.config", krb5),
+                ("sasl.kerberos.service.name", "kafka"),
+                ("sasl.kerberos.min.time.before.relogin", "30000"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(c.get("sasl.mechanisms"), Some("GSSAPI"));
+        assert_eq!(c.get("sasl.kerberos.min.time.before.relogin"), Some("30000"));
+        assert_eq!(c.get("sasl.username"), None);
         assert!(client_config(Role::Admin, &props(&[("ssl.truststore.location", "/missing.jks")])).is_err());
     }
 }

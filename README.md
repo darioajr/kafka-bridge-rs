@@ -39,8 +39,8 @@ lab/dev.sh cargo clippy --all-targets
 
 conformance/run.py                          # both stacks must be up
 
-lab/certs.sh                                # configuration variants need a secured broker and Keycloak
-for i in java rust; do lab/stack.sh down $i; KAFKA_SECURE=1 KAFKA_OAUTH=1 lab/stack.sh up $i; done
+lab/certs.sh                                # configuration variants need a secured broker, Keycloak and a KDC
+for i in java rust; do lab/stack.sh down $i; KAFKA_SECURE=1 KAFKA_OAUTH=1 KAFKA_KERBEROS=1 lab/stack.sh up $i; done
 conformance/variants.py
 
 bench/all.sh                                # more than three hours; stops and starts the stacks itself
@@ -104,10 +104,13 @@ oc start-build kafka-bridge-rs --from-dir=. --follow
 | `src/schema.rs`, `resources/openapi.json` | Validation against the API contract, with the error texts of Vert.x |
 | `src/consumer.rs`, `src/producer.rs`, `src/admin.rs` | Semantics of the Java clients on top of librdkafka |
 | `src/kafka.rs`, `src/config.rs` | Configuration and error translation |
+| `src/oauth/`, `src/kerberos.rs`, `src/stores.rs` | OAUTHBEARER and Kerberos logins, JKS and PKCS#12 stores |
+| `src/kafka_metrics.rs`, `src/jmx_exporter.rs`, `src/metrics.rs` | Kafka client metrics, the rules of the Prometheus JMX exporter |
+| `src/telemetry.rs`, `src/logging.rs` | OpenTelemetry tracing, Log4j 2 levels |
 | `src/records.rs`, `src/json.rs` | JSON, text and binary formats, JSON written as Jackson does |
 | `conformance/` | Differential tests against the Java bridge |
 | `bench/` | k6 load, runner, raw results |
-| `lab/` | Containers for both stacks, operator test |
+| `lab/` | Containers for both stacks, Keycloak, KDC, operator test |
 | `image/` | Entry point for the operator, license collection |
 
 ## Release

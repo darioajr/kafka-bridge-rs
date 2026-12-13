@@ -28,6 +28,10 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
   scope and audience, refresh token, fixed access token, client assertion, and a wrong secret; and with the Kafka
   client's own handler: client secret in the JAAS options or in settings, a signed client assertion, and a token
   endpoint missing from `org.apache.kafka.sasl.oauthbearer.allowed.urls`.
+  Kerberos (GSSAPI) against a KDC: key table, tickets renewed past their two-minute lifetime while the broker asks
+  for a new login every minute, `serviceName` in the JAAS options, the system's krb5.conf, a ticket cache, a principal
+  without ACLs, and logins that fail: an outdated key table, an unknown principal, a KDC host that does not exist, no service name
+  and no credentials.
   JKS and PKCS#12 key and trust stores written by keytool and OpenSSL, including PKCS#12 with the RC2 encryption of
   older JDKs, stores of one type named as the other, no trust store password, and wrong store or key passwords; also
   as trust store of the OAuth token endpoint.
@@ -49,6 +53,8 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
 | Commit of a negative offset, seek without partition number | 500, plain text | 500, JSON error like all others |
 | Record with `"timestamp": 0` | Stored as 0 | Stored as the current time: librdkafka reads 0 as "not set" when it creates the record, and its API has no other way to pass a timestamp (Kafka refuses negative ones) |
 | Unknown name in `http.ssl.enabled.cipher.suites` | Starts, then fails every TLS handshake | Refuses to start |
+| `http.port` that is not a number | Logs nothing, never listens and never exits | Exits with code 1 |
+| `http.management.port` equal to `http.port` | Starts both servers on that port, which Vert.x shares between them | Exits with code 1 (port in use) |
 | TLS 1.3 client without a group in common | Alert `unexpected_message` | Alert `handshake_failure` |
 | PKCS#12 trust store without `ssl.truststore.password` | Starts without any of its certificates, which are encrypted; every Kafka request fails | Refuses to start |
 | `sasl.login.callback.handler.class` set to Kafka's `OAuthBearerLoginCallbackHandler` | Never ready: the image lacks jose4j, which the handler needs (`NoClassDefFoundError`) | Works |
@@ -57,7 +63,8 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
 
 The bridge refuses to start with these settings, rather than ignoring them, except where noted:
 
-- Kerberos (`GSSAPI`) login for Kafka. PLAIN, SCRAM and OAUTHBEARER are accepted.
+- For GSSAPI: login modules other than `com.sun.security.auth.module.Krb5LoginModule`, and logins that would ask for a
+  password (neither `useKeyTab` nor `useTicketCache`), which fail in Java as well.
 - For OAUTHBEARER: login handlers other than the Strimzi OAuth library's `JaasClientOauthLoginCallbackHandler` and
   Kafka's `OAuthBearerLoginCallbackHandler` (none set means unsecured tokens, as in Kafka); Kafka's `sasl.oauthbearer.assertion.template.file`, `jwt.retriever.class`
   other than its own, and `BrokerJwtValidator` on the client.
@@ -83,6 +90,20 @@ Other limits:
   is used with a warning).
 - Java system properties such as `org.apache.kafka.sasl.oauthbearer.allowed.urls` are read as `-Dkey=value` from
   `JAVA_OPTS` and `STRIMZI_JAVA_SYSTEM_PROPERTIES`, which the operator sets from `jvmOptions.javaSystemProperties`.
+- Kerberos (GSSAPI) takes the `Krb5LoginModule` options of `sasl.jaas.config`: `useKeyTab` with `principal` and
+  `keyTab` (or the default key table of krb5.conf), or `useTicketCache` with an optional `ticketCache`; the others,
+  such as `storeKey`, `doNotPrompt` and `renewTGT`, change nothing. `serviceName` there or
+  `sasl.kerberos.service.name` names the brokers' service, and one of them is needed, as in Java. librdkafka runs
+  `kinit` (included in the image) with the key table when a client starts and every
+  `sasl.kerberos.min.time.before.relogin` milliseconds (default 60000), and keeps the tickets in the credentials cache
+  of the process; Java keeps them in memory and logs in again at about 80% of their lifetime
+  (`sasl.kerberos.ticket.renew.*` are ignored with a warning). `sasl.kerberos.kinit.cmd` is the path of `kinit`, as
+  in Java. Tickets of a cache are used as they are: nothing renews them, as in Java without `renewTGT`. One
+  `ticketCache` applies to all Kafka clients. The system properties `java.security.krb5.conf` and
+  `sun.security.krb5.debug` become `KRB5_CONFIG` and `KRB5_TRACE`; without them `/etc/krb5.conf` applies, as for the
+  JDK. MIT Kerberos reads settings of krb5.conf that the JDK ignores: with `dns_canonicalize_hostname = false`, its
+  `qualify_shortname` adds the search domain of `/etc/resolv.conf` to a broker's host name without dots, unless it is
+  set to `""`.
 - From a key store with several private keys, the first is used. Java picks one that suits the server.
 - Logging takes only levels from the Log4j 2 file: appenders, patterns and filters are ignored, and lines have the
   format of this bridge. Parts of the bridge log on the logger of their Java counterpart, such as
@@ -124,7 +145,7 @@ offsets are the same.
 | Resource field | Support |
 |---|---|
 | `tls`, `authentication` types `tls`, `scram-sha-256`, `scram-sha-512`, `plain` | Yes. Certificates and passwords are read from Secrets through the Kubernetes API, like the Java bridge does |
-| `authentication` type `custom` | With PLAIN, SCRAM or OAUTHBEARER; no Kerberos |
+| `authentication` type `custom` | With PLAIN, SCRAM, OAUTHBEARER or GSSAPI (GSSAPI not run under the operator) |
 | `http`, `http.cors`, `http.tls` | Yes, with the cipher suites and groups listed above |
 | `producer`, `consumer`, `adminClient`, `rack`, `template`, `resources`, probes | Yes, with the Kafka settings listed above |
 | `logging` | Levels per logger, with the Java logger names. Changes apply without a restart, within the `monitorInterval` the operator sets |

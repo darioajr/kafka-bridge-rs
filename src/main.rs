@@ -9,6 +9,7 @@ mod jmx_exporter;
 mod json;
 mod kafka;
 mod kafka_metrics;
+mod kerberos;
 mod kubernetes;
 mod logging;
 mod metrics;
@@ -85,6 +86,9 @@ fn run(path: Option<PathBuf>) -> Result<u8, String> {
         kafka_clients.push(("consumer.", &config.kafka_consumer));
     }
     openssl::configure(&kafka_clients)?;
+    for w in kerberos::environment(&kafka_clients) {
+        tracing::warn!("{w}");
+    }
     // Consumer operations block a thread each, idle ones are stopped after a few seconds.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

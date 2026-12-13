@@ -1,7 +1,7 @@
 # Toolchain stage: also used on its own (--target toolchain) as the development image.
 FROM registry.access.redhat.com/ubi9/ubi:latest AS toolchain
 RUN dnf install -y --nodocs --setopt=install_weak_deps=0 \
-        cargo rustfmt clippy cmake gcc gcc-c++ make perl-core openssl-devel zlib-devel \
+        cargo rustfmt clippy cmake gcc gcc-c++ make perl-core openssl-devel zlib-devel cyrus-sasl-devel krb5-devel \
     && dnf clean all
 
 FROM toolchain AS build
@@ -23,6 +23,7 @@ FROM registry.access.redhat.com/ubi9/ubi:latest AS rootfs
 COPY --from=micro / /rootfs/
 RUN dnf install -y --installroot /rootfs --releasever 9 --nodocs --setopt=install_weak_deps=0 \
         --setopt=reposdir=/etc/yum.repos.d openssl-libs zlib libstdc++ ca-certificates \
+        cyrus-sasl-lib cyrus-sasl-gssapi krb5-libs krb5-workstation \
     && dnf --installroot /rootfs clean all \
     && rm -rf /rootfs/var/cache/* /rootfs/var/log/dnf* /rootfs/var/log/yum*
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Differential checks that need another bridge configuration: CORS, disabled parts, consumer timeout, HTTPS,
-Kafka authentication and authorization, and shutdown.
+Kafka authentication (Kerberos included) and authorization, and shutdown.
 
-Needs both stacks started with a secured broker and Keycloak:
-  lab/certs.sh; for i in java rust; do lab/stack.sh down $i; KAFKA_SECURE=1 KAFKA_OAUTH=1 lab/stack.sh up $i; done
+Needs both stacks started with a secured broker, Keycloak and the KDC:
+  lab/certs.sh; for i in java rust; do lab/stack.sh down $i; KAFKA_SECURE=1 KAFKA_OAUTH=1 KAFKA_KERBEROS=1 lab/stack.sh up $i; done
 and, for the TLS handshakes of httpstls and the tokens of oauth, the toolchain image that `lab/dev.sh true` builds.
 
   conformance/variants.py [variant...]      run all or the given variants and compare
@@ -54,6 +54,24 @@ def native(props, **options):
             "kafka.sasl.oauthbearer.token.endpoint.url": KEYCLOAK,
             **{f"kafka.{k}": v for k, v in props.items()},
             "kafka.sasl.jaas.config": f"{JAAS}.oauthbearer.OAuthBearerLoginModule required {jaas_options(options)};"}
+
+
+# The GSSAPI listener, and the key tables and krb5.conf of the lab KDC, as both bridges see them.
+KERBEROS = {"kafka.bootstrap.servers": "kafka:9097", "kafka.security.protocol": "SASL_PLAINTEXT",
+            "kafka.sasl.mechanism": "GSSAPI"}
+KERBEROS_FILES = f"{ROOT}/target/kerberos:/kerberos"
+
+
+def krb5(service="kafka", **options):
+    """Kerberos login with Krb5LoginModule: `options` go to its JAAS line, `service` to sasl.kerberos.service.name."""
+    line = " ".join(f"{k}={v}" if isinstance(v, bool) else f'{k}="{v}"' for k, v in options.items()).replace("True", "true")
+    return {**KERBEROS, **({"kafka.sasl.kerberos.service.name": service} if service else {}),
+            "kafka.sasl.jaas.config": f"com.sun.security.auth.module.Krb5LoginModule required {line};"}
+
+
+def keytab(name="bridge", principal=None, **options):
+    return krb5(**options, useKeyTab=True, storeKey=True, keyTab=f"/kerberos/{name}.keytab",
+                principal=principal or f"{name}@KBRS.TEST")
 
 
 def java_opts(**props):
@@ -814,12 +832,57 @@ rules:
         self.record("badpassword.poll", {"status": r.status, "body": data.decode()})
         self.http("badpassword.delete", "DELETE", base)
 
+    def v_kerberos(self):
+        """GSSAPI logins against the lab KDC, with key tables, a ticket cache, and logins that fail."""
+        self.secure_setup()
+        conf = java_opts(**{"java.security.krb5.conf": "/kerberos/krb5.conf"})
+        self.start(keytab(), env=conf, mounts=KERBEROS_FILES)
+        self.round_trip("kerberos.keytab")
+        # Tickets of bridge@KBRS.TEST last two minutes and the broker asks for a new login every minute.
+        time.sleep(150)
+        self.round_trip("kerberos.renewed")
+        self.start(keytab(service=None, serviceName="kafka"), env=conf, mounts=KERBEROS_FILES)
+        self.round_trip("kerberos.service-in-jaas")
+        # The krb5.conf of the system, without the system property.
+        self.start(keytab(), mounts=f"{KERBEROS_FILES} {ROOT}/target/kerberos/krb5.conf:/etc/krb5.conf")
+        self.round_trip("kerberos.system-krb5-conf")
+        cache = f"/keytabs/{self.name}.ccache"
+        out = subprocess.run(["podman", "exec", "kbrs-kdc", "sh", "-c", f"kinit -k -t /keytabs/bridge.keytab -c {cache} "
+                              f"bridge@KBRS.TEST && chmod 644 {cache}"], capture_output=True, text=True)
+        assert out.returncode == 0, out.stderr
+        self.start(krb5(useTicketCache=True, ticketCache=f"/kerberos/{self.name}.ccache"), env=conf, mounts=KERBEROS_FILES)
+        self.round_trip("kerberos.ticket-cache")
+        self.start(keytab("other"), env=conf, mounts=KERBEROS_FILES)
+        self.http("kerberos.other.produce", "POST", f"/topics/{self.topic('acl')}", {"records": [{"value": "a"}]}, TEXT)
+        self.http("kerberos.other.list", "GET", "/topics", body_mask=lambda b: json.dumps("cf-" in b))
+        failures = {
+            "stale-keytab": (keytab("stale", "bridge@KBRS.TEST"), conf),
+            "unknown-principal": (keytab(principal="ghost@KBRS.TEST"), conf),
+            "no-kdc": (keytab(), java_opts(**{"java.security.krb5.conf": "/kerberos/krb5-nokdc.conf"})),
+            "no-service-name": (keytab(service=None), conf),
+            "no-credentials": (krb5(principal="bridge@KBRS.TEST"), conf),
+        }
+        for case, (props, env) in failures.items():
+            ready = self.start(props, wait_ready=False, env=env, mounts=KERBEROS_FILES)
+            self.record(f"kerberos.{case}.ready", {"ready": ready})
+            running = subprocess.run(["podman", "inspect", "-f", "{{.State.Running}}", f"kbrs-bridge-{self.name}"],
+                                     capture_output=True, text=True).stdout.strip() == "true"
+            if not running:
+                self.record(f"kerberos.{case}.requests", {"status": "not running"})
+                continue
+            self.http(f"kerberos.{case}.produce", "POST", f"/topics/{self.topic('acl')}", {"records": [{"value": "a"}]}, TEXT)
+            self.fresh()
+            self.http(f"kerberos.{case}.list", "GET", "/topics")
+
     def v_exit(self):
         """Exit codes: after other signals that stop the JVM, and when the bridge cannot start."""
         container = f"kbrs-bridge-{self.name}"
 
         def exit_code():
-            subprocess.run(["podman", "wait", container], capture_output=True, timeout=60)
+            try:
+                subprocess.run(["podman", "wait", container], capture_output=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                return "still running"
             out = subprocess.run(["podman", "inspect", "-f", "{{.State.ExitCode}}", container], capture_output=True,
                                  text=True)
             return out.stdout.strip()
@@ -830,7 +893,7 @@ rules:
             self.record(f"exit.sig{signal_name.lower()}", {"code": exit_code()})
         failures = {"missing-exporter-config": {"bridge.metrics": "jmxPrometheusExporter",
                                                 "bridge.metrics.exporter.config.path": "/nowhere.yaml"},
-                    "port-in-use": {"http.management.port": "8080"}}
+                    "invalid-port": {"http.port": "port"}}
         for case, props in failures.items():
             self.start(props, wait_ready=False)
             self.record(f"exit.{case}", {"code": exit_code()})

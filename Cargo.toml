@@ -19,7 +19,7 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "rt-tokio"] }
 prometheus = { version = "0.14", default-features = false, features = ["process"] }
 # OpenSSL is linked dynamically so the UBI (FIPS capable) library is the one in use.
-rdkafka = { version = "0.40", default-features = false, features = ["cmake-build", "ssl", "libz", "zstd", "tokio", "tracing"] }
+rdkafka = { version = "0.40", default-features = false, features = ["cmake-build", "ssl", "gssapi", "libz", "zstd", "tokio", "tracing"] }
 rustix = { version = "0.38", default-features = false, features = ["std", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }

@@ -1,0 +1,7 @@
+# Kerberos KDC for the lab (see kdc.sh).
+FROM registry.access.redhat.com/ubi9/ubi:latest
+RUN dnf install -y --nodocs --setopt=install_weak_deps=0 krb5-server krb5-workstation && dnf clean all
+COPY kdc.conf /var/kerberos/krb5kdc/kdc.conf
+COPY krb5.conf /etc/krb5.conf
+COPY --chmod=755 kdc.sh /kdc.sh
+CMD ["/kdc.sh"]

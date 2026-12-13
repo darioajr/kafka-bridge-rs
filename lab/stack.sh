@@ -7,13 +7,17 @@
 # JAVA_IMAGE, RUST_IMAGE. KAFKA_SECURE=1 adds authorization and two TLS listeners to the broker: 9094 with SASL
 # (users bridge/bridge-secret) and 9095 with client certificates. KAFKA_OAUTH=1 (with KAFKA_SECURE=1) also starts
 # Keycloak, shared by both stacks as http://keycloak:8080 and https://keycloak:8443 (realm kbrs, see lab/oauth), and
-# adds listener 9096 with SASL/OAUTHBEARER, whose principal is the token's preferred_username.
+# adds listener 9096 with SASL/OAUTHBEARER, whose principal is the token's preferred_username. KAFKA_KERBEROS=1 (with
+# KAFKA_SECURE=1) also starts a KDC, shared by both stacks as kdc:88 (realm KBRS.TEST, see lab/kerberos), whose key
+# tables and krb5.conf are in target/kerberos, and adds listener 9097 with SASL/GSSAPI, which makes clients log in
+# again every minute.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KAFKA_IMAGE="${KAFKA_IMAGE:-docker.io/apache/kafka:4.1.0}"
 JAVA_IMAGE="${JAVA_IMAGE:-quay.io/strimzi/kafka-bridge:1.3.0}"
 RUST_IMAGE="${RUST_IMAGE:-localhost/kafka-bridge-rs:latest}"
 KEYCLOAK_IMAGE="${KEYCLOAK_IMAGE:-quay.io/keycloak/keycloak:26.4}"
+KDC_IMAGE=localhost/kbrs-kdc
 JWKS=http://keycloak:8080/realms/kbrs/protocol/openid-connect/certs
 
 action="${1:?up|down|bridge}"; impl="${2:?java|rust}"
@@ -35,6 +39,7 @@ if [ -n "${KAFKA_SECURE:-}" ]; then
   advertised="PLAINTEXT://kafka:9092,SASLTLS://kafka:9094,MUTUAL://kafka:9095"
   protocols="CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,SASLTLS:SASL_SSL,MUTUAL:SSL"
   [ -n "${KAFKA_OAUTH:-}" ] && { listeners+=",OAUTH://:9096"; advertised+=",OAUTH://kafka:9096"; protocols+=",OAUTH:SASL_PLAINTEXT"; }
+  [ -n "${KAFKA_KERBEROS:-}" ] && { listeners+=",KERBEROS://:9097"; advertised+=",KERBEROS://kafka:9097"; protocols+=",KERBEROS:SASL_PLAINTEXT"; }
   secure=(
     -v "$ROOT/lab/certs:/etc/kafka/secrets:ro"
     -e "KAFKA_LISTENERS=$listeners"
@@ -57,9 +62,21 @@ if [ -n "${KAFKA_SECURE:-}" ]; then
       -e "KAFKA_LISTENER_NAME_OAUTH_OAUTHBEARER_SASL_SERVER_CALLBACK_HANDLER_CLASS=$jaas.oauthbearer.OAuthBearerValidatorCallbackHandler"
       -e "KAFKA_SASL_OAUTHBEARER_JWKS_ENDPOINT_URL=$JWKS"
       -e KAFKA_SASL_OAUTHBEARER_SUB_CLAIM_NAME=preferred_username
-      -e "KAFKA_OPTS=-Dorg.apache.kafka.sasl.oauthbearer.allowed.urls=$JWKS"
     )
   fi
+  if [ -n "${KAFKA_KERBEROS:-}" ]; then
+    secure+=(
+      -v "$ROOT/target/kerberos:/etc/kafka/kerberos:ro"
+      -e KAFKA_LISTENER_NAME_KERBEROS_SASL_ENABLED_MECHANISMS=GSSAPI
+      -e "KAFKA_LISTENER_NAME_KERBEROS_GSSAPI_SASL_JAAS_CONFIG=com.sun.security.auth.module.Krb5LoginModule required useKeyTab=true storeKey=true keyTab=\"/etc/kafka/kerberos/kafka.keytab\" principal=\"kafka/kafka@KBRS.TEST\";"
+      -e KAFKA_SASL_KERBEROS_SERVICE_NAME=kafka
+      -e KAFKA_LISTENER_NAME_KERBEROS_GSSAPI_CONNECTIONS_MAX_REAUTH_MS=60000
+    )
+  fi
+  opts=""
+  [ -n "${KAFKA_OAUTH:-}" ] && opts+=" -Dorg.apache.kafka.sasl.oauthbearer.allowed.urls=$JWKS"
+  [ -n "${KAFKA_KERBEROS:-}" ] && opts+=" -Djava.security.krb5.conf=/etc/kafka/kerberos/krb5.conf"
+  [ -n "$opts" ] && secure+=(-e "KAFKA_OPTS=${opts# }")
 fi
 
 # One Keycloak for both stacks, on a network of its own and joined to each stack's network.
@@ -92,9 +109,36 @@ stop_keycloak() {
   fi
 }
 
+# One KDC for both stacks, like Keycloak. Each new KDC writes new key tables.
+start_kdc() {
+  podman network exists kbrs-kerberos || podman network create kbrs-kerberos >/dev/null
+  if ! podman container exists kbrs-kdc; then
+    podman image exists "$KDC_IMAGE" || podman build -q -t "$KDC_IMAGE" "$ROOT/lab/kerberos" >/dev/null
+    mkdir -p "$ROOT/target/kerberos"
+    podman run -d --name kbrs-kdc --network kbrs-kerberos --network-alias kdc \
+      -v "$ROOT/target/kerberos:/keytabs" "$KDC_IMAGE" >/dev/null
+  fi
+  for _ in $(seq 1 60); do
+    podman logs kbrs-kdc 2>&1 | grep "KDC ready" >/dev/null && break
+    sleep 1
+  done
+  podman logs kbrs-kdc 2>&1 | grep "KDC ready" >/dev/null || { echo "KDC did not start" >&2; podman logs --tail 30 kbrs-kdc >&2; return 1; }
+  podman network connect --alias kdc "$net" kbrs-kdc 2>/dev/null || true
+}
+
+stop_kdc() {
+  podman container exists kbrs-kdc || return 0
+  podman network disconnect -f "$net" kbrs-kdc >/dev/null 2>&1 || true
+  local nets; nets="$(podman inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' kbrs-kdc)"
+  if [ "$(echo $nets)" = kbrs-kerberos ]; then
+    podman rm -f kbrs-kdc >/dev/null; podman network rm -f kbrs-kerberos >/dev/null 2>&1 || true
+  fi
+}
+
 start_kafka() {
   podman network exists "$net" || podman network create "$net" >/dev/null
   [ -n "${KAFKA_OAUTH:-}" ] && start_keycloak
+  [ -n "${KAFKA_KERBEROS:-}" ] && start_kdc
   podman container exists "$kafka" && return 0
   podman run -d --name "$kafka" --network "$net" --network-alias kafka \
     ${KAFKA_CPUSET:+--cpuset-cpus "$KAFKA_CPUSET"} --memory 2g \
@@ -142,6 +186,6 @@ start_bridge() {
 case "$action" in
   up) start_kafka; start_bridge; echo "$impl up: api=http://localhost:$api management=http://localhost:$mgmt" ;;
   bridge) start_bridge ;;
-  down) podman rm -f "$bridge" "$kafka" >/dev/null 2>&1 || true; stop_keycloak; podman network rm -f "$net" >/dev/null 2>&1 || true ;;
+  down) podman rm -f "$bridge" "$kafka" >/dev/null 2>&1 || true; stop_keycloak; stop_kdc; podman network rm -f "$net" >/dev/null 2>&1 || true ;;
   *) echo "unknown action: $action" >&2; exit 2 ;;
 esac
