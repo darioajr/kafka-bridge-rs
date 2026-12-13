@@ -8,7 +8,7 @@ and, for the TLS handshakes of httpstls and the tokens of oauth, the toolchain i
 
   conformance/variants.py [variant...]      run all or the given variants and compare
 """
-import base64, http.client, json, os, pathlib, re, ssl, subprocess, sys, threading, time, uuid
+import base64, http.client, json, os, pathlib, re, ssl, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from run import BIN, JSON, TARGETS, TEXT, V2, Runner
@@ -87,6 +87,83 @@ HTTPS = {"http.ssl.enable": "true", "http.ssl.certificate.location": "/certs/bri
          "http.ssl.key.location": "/certs/bridge.key"}
 # OpenSSL client for TLS handshakes; the image is built by lab/dev.sh.
 PROBE_IMAGE = "localhost/kbrs-toolchain"
+JAEGER_LOCK = threading.Lock()
+
+
+def ensure_jaeger():
+    """Jaeger on both lab networks, as lab/observability.sh starts it."""
+    with JAEGER_LOCK:
+        running = subprocess.run(["podman", "container", "inspect", "-f", "{{.State.Running}}", "kbrs-jaeger"],
+                                 capture_output=True, text=True).stdout.strip()
+        if running != "true":
+            subprocess.run(["podman", "rm", "-f", "kbrs-jaeger"], capture_output=True)
+            subprocess.run(["podman", "run", "-d", "--name", "kbrs-jaeger", "--network", "kbrs-java", "--network",
+                            "kbrs-rust", "-p", "127.0.0.1:16686:16686", "docker.io/jaegertracing/jaeger:latest"],
+                           check=True, capture_output=True)
+            time.sleep(5)
+
+
+def jaeger_trace(trace, tries=20):
+    """The spans of a trace, once Jaeger has them all (two reads in a row with the same count)."""
+    last = None
+    for _ in range(tries):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:16686/api/traces/{trace}", timeout=10) as r:
+                spans = [s for t in json.loads(r.read())["data"] for s in t["spans"]]
+        except urllib.error.HTTPError:
+            spans = []
+        if spans and last is not None and len(spans) == last:
+            return spans
+        last = len(spans) if spans else None
+        time.sleep(1)
+    return []
+
+
+def jaeger_root_traces(service, operation):
+    """IDs of the traces of a service whose root span has this name (Jaeger 2 searches with its v3 API)."""
+    query = urllib.parse.urlencode({"query.service_name": service, "query.operation_name": operation,
+                                    "query.start_time_min": "2000-01-01T00:00:00Z",
+                                    "query.start_time_max": "2100-01-01T00:00:00Z", "query.search_depth": 100})
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:16686/api/v3/traces?{query}", timeout=10) as r:
+            result = json.loads(r.read()).get("result", {})
+    except urllib.error.HTTPError:
+        return []
+    return sorted({s["traceId"] for rs in result.get("resourceSpans", []) for ss in rs["scopeSpans"]
+                   for s in ss["spans"] if s["name"] == operation and not s.get("parentSpanId")})
+
+
+def describe_spans(spans, trace, producers, topic):
+    """Spans by name, kind, parent, links, status and attributes, without IDs and times."""
+    by_id = {s["spanID"]: s for s in spans}
+    kept = {"span.kind", "otel.status_code", "error", "http.request.method", "http.response.status_code",
+            "http.status_code",
+            "url.path", "url.query", "url.scheme", "server.address", "server.port", "http.route",
+            "network.protocol.version", "messaging.system", "messaging.operation", "messaging.destination.name",
+            "messaging.kafka.message.key", "messaging.kafka.message.tombstone", "messaging.kafka.destination.partition",
+            "messaging.kafka.consumer.group", "messaging.client_id", "messaging.message.payload_size_bytes"}
+    out = []
+    for s in spans:
+        refs = []
+        for ref in s.get("references", []):
+            if ref["refType"] == "CHILD_OF" and ref["traceID"] == trace:
+                parent = by_id.get(ref["spanID"])
+                refs.append("parent " + (parent["operationName"] if parent else "remote"))
+            else:
+                refs.append("link " + producers.get((ref["traceID"], ref["spanID"]), "other"))
+        tags = {}
+        for t in s["tags"]:
+            if t["key"] in ("otel.scope.name", "otel.scope.version", "internal.span.format", "otel.library.name",
+                            "otel.library.version"):
+                continue
+            value = t["value"]
+            if t["key"] == "messaging.client_id":
+                value = re.sub(r"^producer-\d+$", "producer-N", str(value))
+            tags[t["key"]] = value if t["key"] in kept else "<value>"
+        name = s["operationName"].replace(topic, "<topic>")
+        out.append(json.dumps({"name": name, "refs": sorted(refs), "tags": dict(sorted(tags.items()))},
+                              sort_keys=True).replace(topic, "<topic>"))
+    return sorted(out)
 # What a client offers, in its order of preference. TLS 1.2 offers with groups allow ECDHE only, so the server cannot
 # fall back to DHE, which only Java has.
 OFFERS = {
@@ -125,6 +202,15 @@ class Variant(Runner):
             raise RuntimeError(f"{self.name} did not start:\n{p.stderr}")
         self.fresh()
         return p.returncode == 0
+
+    def new_topic(self, topic, partitions):
+        """Creates a topic, trying again when the broker is slow to answer."""
+        for _ in range(3):
+            out = self.cli("kafka-topics.sh", "--create", "--topic", topic, "--partitions", str(partitions))
+            if "Created topic" in out or "already exists" in out:
+                return
+            time.sleep(2)
+        raise AssertionError(out)
 
     def secure_setup(self):
         for m in ("SCRAM-SHA-512", "SCRAM-SHA-256"):
@@ -406,6 +492,73 @@ class Variant(Runner):
                 counts[key] = counts.get(key, 0) + 1
         return dict(sorted(counts.items()))
 
+    def v_tracing(self):
+        """OpenTelemetry spans of requests, records sent and records consumed, read back from Jaeger. Each request
+        carries its own trace, so that its spans can be fetched by trace ID."""
+        ensure_jaeger()
+        service = f"bridge-{self.name}-{self.run}"
+        self.start({"bridge.tracing": "opentelemetry"},
+                   env=f"OTEL_SERVICE_NAME={service} OTEL_EXPORTER_OTLP_ENDPOINT=http://kbrs-jaeger:4317 "
+                       "OTEL_BSP_SCHEDULE_DELAY=200")
+        topic = f"tracing-{self.run}"
+        self.new_topic(topic, 2)
+        traces = {}
+
+        def traced(case, method, path, body=None, ctype=None, **kw):
+            trace = uuid.uuid4().hex
+            traces[case] = trace
+            headers = {"traceparent": f"00-{trace}-{uuid.uuid4().hex[:16]}-01", **kw.pop("headers", {})}
+            return self.http(case, method, path, body, ctype, headers=headers, **kw)
+
+        records = [{"key": "k1", "value": "a", "partition": 0}, {"value": "b", "partition": 1},
+                   {"key": "k3", "value": None, "partition": 0}]
+        # JSON, where a record may have no value.
+        traced("tracing.send", "POST", f"/topics/{topic}", {"records": records}, JSON)
+        traced("tracing.send-tombstone", "POST", f"/topics/{topic}",
+               {"records": [{"key": "a2V5", "value": None, "partition": 1}]}, "application/vnd.kafka.binary.v2+json")
+        traced("tracing.send-partition", "POST", f"/topics/{topic}/partitions/1", {"records": [{"value": "c"}]}, TEXT)
+        traced("tracing.send-unknown-topic", "POST", "/topics/tracing-missing-topic", {"records": [{"value": "x"}]}, TEXT)
+        self.fresh()
+        traced("tracing.send-invalid", "POST", f"/topics/{topic}", {"records": [{"nothing": 1}]}, TEXT)
+        traced("tracing.list", "GET", "/topics", body_mask=lambda b: "")
+        group, name = f"ok-tracing-{self.run}", "c1"
+        base = f"/consumers/{group}/instances/{name}"
+        traced("tracing.create", "POST", f"/consumers/{group}",
+               {"name": name, "format": "text", "auto.offset.reset": "earliest"}, V2)
+        traced("tracing.subscribe", "POST", base + "/subscription", {"topics": [topic]}, V2)
+        got = []
+        for i in range(20):
+            case = f"tracing.poll{i}"
+            r, data = self.raw("GET", f"{base}/records?timeout=1000", headers={"Accept": TEXT, "traceparent":
+                               f"00-{(trace := uuid.uuid4().hex)}-{uuid.uuid4().hex[:16]}-01"})
+            batch = json.loads(data) if r.status == 200 else []
+            if batch:
+                traces[case] = trace
+                got += batch
+            if len(got) >= 5:
+                break
+        self.record("tracing.polled", {"records": len(got)})
+        traced("tracing.commit", "POST", base + "/offsets", None, V2)
+        traced("tracing.delete", "DELETE", base)
+        # A request without a trace starts one; the response does not name it.
+        r, _ = self.raw("POST", f"/topics/{topic}", {"records": [{"value": "root"}]}, TEXT)
+        self.record("tracing.no-parent", {"status": r.status, "traceparent": r.getheader("traceparent")})
+        time.sleep(3)
+        for _ in range(20):
+            roots = jaeger_root_traces(service, "send")
+            if roots:
+                traces["tracing.no-parent"] = roots[0]
+                break
+            time.sleep(1)
+        producers = {}  # span ID of each publish span, to name the links of consumer spans
+        fetched = {case: jaeger_trace(trace) for case, trace in traces.items()}
+        for spans in fetched.values():
+            for s in spans:
+                if s["operationName"].endswith(" publish"):
+                    producers[(s["traceID"], s["spanID"])] = s["operationName"]
+        for case, spans in fetched.items():
+            self.record(case + ".spans", {"spans": describe_spans(spans, traces[case], producers, topic)})
+
     def v_logging(self):
         """Log4j 2 levels per logger, the loggers of operations, and changes applied while running."""
         directory = WORK / f"log4j-{self.name}"
@@ -578,7 +731,7 @@ rules:
                             ("operator", jmx_config("operator.json"))):
             self.start(props, mounts=mounts)
             topic = f"metrics-{mode}-{self.run}"
-            self.cli("kafka-topics.sh", "--create", "--topic", topic, "--partitions", "2")
+            self.new_topic(topic, 2)
             for i in range(5):
                 self.http(f"metrics.{mode}.send{i}", "POST", f"/topics/{topic}",
                           {"records": [{"value": f"a{i}", "partition": 0}, {"value": f"b{i}", "partition": 1}]}, TEXT)

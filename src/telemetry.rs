@@ -75,13 +75,18 @@ impl RequestSpan {
         cx.span().end();
     }
 
-    /// Starts and ends the producer span of a record, returning the header that links consumers to it.
-    pub fn record_header(&self, topic: &str) -> Option<(String, Vec<u8>)> {
+    /// Starts and ends the producer span of a record, returning the header that links consumers to it. As the
+    /// Java client's tracing interceptor, which sees keys as bytes and so does not report them (and records always
+    /// have a value, so there are no tombstones to report).
+    pub fn record_header(&self, topic: &str, client_id: &str) -> Option<(String, Vec<u8>)> {
         let (cx, tracer) = (self.0.as_ref()?, TRACER.get()?);
+        let mut attributes = messaging(topic);
+        attributes.push(KeyValue::new("messaging.operation", "publish"));
+        attributes.push(KeyValue::new("messaging.client_id", client_id.to_owned()));
         let mut span = tracer
             .span_builder(format!("{topic} publish"))
             .with_kind(SpanKind::Producer)
-            .with_attributes(messaging(topic).into_iter().chain([KeyValue::new("messaging.operation", "publish")]))
+            .with_attributes(attributes)
             .start_with_context(tracer, cx);
         let value = carrier(&Context::new().with_remote_span_context(span.span_context().clone()));
         span.end();

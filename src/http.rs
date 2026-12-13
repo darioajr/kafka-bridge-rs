@@ -708,10 +708,6 @@ async fn send_records(
     let topic = call.param("topicname");
     let mut records = records::from_body(format, &body.unwrap_or_default(), partition)
         .map_err(|e| error(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
-    for record in &mut records {
-        record.headers.extend(span.record_header(topic));
-    }
-
     let producer = match &app.producer {
         Some(p) => p,
         None => call
@@ -722,6 +718,10 @@ async fn send_records(
             .await
             .map_err(|e: String| error(StatusCode::INTERNAL_SERVER_ERROR, &e))?,
     };
+    // As the tracing interceptor of the Java client, when the record is handed to the producer.
+    for record in &mut records {
+        record.headers.extend(span.record_header(topic, producer.client_id()));
+    }
     // Like the threads of the Java bridge, the permit covers queueing the records but not their delivery.
     let permit = app.permit()?;
     let outcomes = producer.send(topic, records).await;

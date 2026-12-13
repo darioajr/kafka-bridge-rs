@@ -104,12 +104,14 @@ pub struct Producer {
     max_block: Duration,
     metadata_max_age: Duration,
     max_request_size: usize,
+    client_id: String,
 }
 
 impl Producer {
     pub fn new(props: &Props, metrics: Option<Arc<Metrics>>) -> Result<Self, String> {
         let mut config = kafka::client_config(Role::Producer, props)?;
         let measured = kafka::measure(Role::Producer, &mut config, props, metrics.as_deref())?;
+        let client_id = config.get("client.id").unwrap_or_default().to_owned();
         let inner: ThreadedProducer<Context> =
             config.create_with_context(Context { refusal: Refusal::measured(measured) }).map_err(|e| e.to_string())?;
         let inner = Arc::new(inner);
@@ -120,7 +122,12 @@ impl Producer {
             max_block: kafka::millis(props, "max.block.ms", 60_000)?,
             metadata_max_age: kafka::millis(props, "metadata.max.age.ms", 300_000)?,
             max_request_size: kafka::number(props, "max.request.size", 1_048_576)?.max(0) as usize,
+            client_id,
         })
+    }
+
+    pub fn client_id(&self) -> &str {
+        &self.client_id
     }
 
     /// Queues the records and returns a channel with their outcomes, in order.

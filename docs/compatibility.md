@@ -32,9 +32,12 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
   as trust store of the OAuth token endpoint.
   Log4j 2 levels: which request and response lines are logged, per operation and for the bridge, with the image's
   defaults and with a file, and after two changes to the file while running.
-
-With tracing on, both bridges produce spans with the same names, kinds and parents, and add `traceparent` to records. That was
-compared by hand. The only attribute missing in Rust is `messaging.client_id`.
+  Kafka client metrics with both metrics types: names, labels and types of the series, with the default exporter
+  rules, custom rules, the exporter's default format, the operator's JSON, and invalid or missing files.
+  OpenTelemetry tracing, read back from Jaeger: the spans of each request (with and without an incoming
+  `traceparent`), of each record sent and of each record received, with their names, kinds, parents, links to the
+  producing span, status and attributes, for records sent with and without keys, to an unknown topic, and requests
+  that fail validation.
 
 ## Accepted differences
 
