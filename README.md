@@ -60,7 +60,12 @@ The settings of the Java bridge apply, including `kafka.*`, `kafka.producer.*`, 
 | `bridge.producer.mode` | `shared` | `shared`: one Kafka producer for all connections. `per-connection`: one each, as in Java |
 | `kafka.librdkafka.<name>` | | Passed to librdkafka as `<name>` |
 
-`RUST_LOG` sets the log level (default `info`, which logs two lines per request like the Java bridge).
+Log levels come from the Log4j 2 properties file of the Java bridge, with its logger names, for example
+`logger.send.name = http.openapi.operation.send` for the lines of one operation or `io.strimzi.kafka.bridge` for the
+bridge. It is the file in `KAFKA_BRIDGE_LOG4J_OPTS` (`-Dlog4j2.configurationFile=`), else `log4j2.properties` next to
+the configuration file, as the Strimzi operator mounts it, else the defaults of the Java image: two lines per request,
+none for `/healthy`, `/ready` and `/metrics`. With `monitorInterval` set, changes apply without a restart. `RUST_LOG`,
+for development, replaces all of this.
 
 ## Run it with the Strimzi operator
 

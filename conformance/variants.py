@@ -112,12 +112,13 @@ class Variant(Runner):
             value[methods] = ",".join(sorted(value[methods].split(",")))
         super().record(case, value)
 
-    def start(self, props, wait_ready=True, env=None):
-        """(Re)starts the bridge with the shared configuration plus `props`, and `env` as BRIDGE_ENV."""
+    def start(self, props, wait_ready=True, env=None, log4j=None):
+        """(Re)starts the bridge with the shared configuration plus `props`, `env` as BRIDGE_ENV and the Log4j 2
+        file `log4j`."""
         WORK.mkdir(parents=True, exist_ok=True)
         path = WORK / f"{self.name}.properties"
         path.write_text(BASE + "\n" + "\n".join(f"{k}={v}" for k, v in props.items()) + "\n")
-        environ = {**os.environ, "BRIDGE_ENV": env} if env else None
+        environ = {**os.environ, **({"BRIDGE_ENV": env} if env else {}), **({"BRIDGE_LOG4J": str(log4j)} if log4j else {})}
         p = subprocess.run([ROOT / "lab/stack.sh", "bridge", self.name, path], capture_output=True, text=True, env=environ)
         if wait_ready and p.returncode:
             raise RuntimeError(f"{self.name} did not start:\n{p.stderr}")
@@ -388,6 +389,65 @@ class Variant(Runner):
             self.record(f"stores.{case}.ready", {"ready": ready})
             if ready:
                 self.round_trip(f"stores.{case}")
+
+    def log_lines(self):
+        """Which request and response lines the bridge logged since the last call, by kind and operation."""
+        out = subprocess.run(["podman", "logs", f"kbrs-bridge-{self.name}"], capture_output=True, text=True)
+        # Each stream on its own: new lines of one would shift those of the other.
+        streams = (out.stdout.splitlines(), out.stderr.splitlines())
+        marks = getattr(self, "log_marks", (0, 0))
+        self.log_marks = tuple(len(s) for s in streams)
+        counts = {}
+        for line in [l for s, m in zip(streams, marks) for l in s[m:]]:
+            m = re.search(r"(ERROR|WARN|INFO|DEBUG).*\[\d+\] (?:([A-Z_]+) )?(Request|Response): (from|statusCode|headers)", line)
+            if m:
+                key = f"{m[1]} {m[2] or '-'} {m[3]} {m[4]}"
+                counts[key] = counts.get(key, 0) + 1
+        return dict(sorted(counts.items()))
+
+    def v_logging(self):
+        """Log4j 2 levels per logger, the loggers of operations, and changes applied while running."""
+        directory = WORK / f"log4j-{self.name}"
+        directory.mkdir(parents=True, exist_ok=True)
+        file = directory / "log4j2.properties"
+        appender = ("appender.console.type = Console\nappender.console.name = STDOUT\n"
+                    "appender.console.layout.type = PatternLayout\n"
+                    "appender.console.layout.pattern = %d{HH:mm:ss} %-5p [%t] %c{1}:%L - %m%n\n"
+                    "rootLogger.appenderRef.console.ref = STDOUT\nmonitorInterval = 5\n")
+        loggers = lambda levels: "".join(f"logger.l{i}.name = {name}\nlogger.l{i}.level = {level}\n"
+                                         for i, (name, level) in enumerate(levels.items()))
+        op = "http.openapi.operation."
+        t = "missing-topic"
+
+        def requests(phase):
+            self.http(f"logging.{phase}.send", "POST", "/topics/log-topic", {"records": [{"value": "a"}]}, TEXT)
+            self.http(f"logging.{phase}.list", "GET", "/topics", body_mask=lambda b: "")
+            self.http(f"logging.{phase}.get", "GET", f"/topics/{t}")
+            self.http(f"logging.{phase}.invalid", "POST", "/topics/log-topic", {"records": [{"nothing": 1}]}, TEXT)
+            self.http(f"logging.{phase}.healthy", "GET", "/healthy", mgmt=True)
+            time.sleep(1)
+            self.record(f"logging.{phase}.lines", self.log_lines())
+
+        self.start({})
+        self.log_marks = (0, 0)
+        self.log_lines()
+        requests("default")
+        file.write_text(appender + "rootLogger.level = INFO\n" + loggers({
+            op + "send": "OFF", op + "listTopics": "WARN", op + "getTopic": "DEBUG", op + "healthy": "INFO"}))
+        self.start({}, log4j=file)
+        self.log_marks = (0, 0)
+        self.log_lines()
+        requests("per-operation")
+        # The server logger rejects invalid requests; WARN on the bridge hides them.
+        file.write_text(appender + "rootLogger.level = WARN\n" + loggers({
+            "io.strimzi.kafka.bridge": "WARN", op + "send": "INFO", op + "getTopic": "OFF"}))
+        time.sleep(12)
+        self.log_lines()
+        requests("reloaded")
+        file.write_text(appender + "rootLogger.level = INFO\n" + loggers({"io.strimzi.kafka.bridge.http": "OFF"}))
+        time.sleep(12)
+        self.log_lines()
+        requests("reloaded-again")
 
     def v_acl(self):
         self.secure_setup()

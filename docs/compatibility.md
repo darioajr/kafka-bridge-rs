@@ -30,6 +30,8 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
   JKS and PKCS#12 key and trust stores written by keytool and OpenSSL, including PKCS#12 with the RC2 encryption of
   older JDKs, stores of one type named as the other, no trust store password, and wrong store or key passwords; also
   as trust store of the OAuth token endpoint.
+  Log4j 2 levels: which request and response lines are logged, per operation and for the bridge, with the image's
+  defaults and with a file, and after two changes to the file while running.
 
 With tracing on, both bridges produce spans with the same names, kinds and parents, and add `traceparent` to records. That was
 compared by hand. The only attribute missing in Rust is `messaging.client_id`.
@@ -79,6 +81,11 @@ Other limits:
 - Java system properties such as `org.apache.kafka.sasl.oauthbearer.allowed.urls` are read as `-Dkey=value` from
   `JAVA_OPTS` and `STRIMZI_JAVA_SYSTEM_PROPERTIES`, which the operator sets from `jvmOptions.javaSystemProperties`.
 - From a key store with several private keys, the first is used. Java picks one that suits the server.
+- Logging takes only levels from the Log4j 2 file: appenders, patterns and filters are ignored, and lines have the
+  format of this bridge. Parts of the bridge log on the logger of their Java counterpart, such as
+  `io.strimzi.kafka.bridge.http.HttpBridge`, `io.strimzi.kafka.bridge.http.HttpSinkBridgeEndpoint` (consumers) and
+  `http.openapi.operation.<operationId>` (request and response lines); librdkafka logs on
+  `org.apache.kafka.clients.NetworkClient`. Their messages are not those of Java. `FATAL` turns a logger off.
 - JSON may be nested 128 levels deep.
 - Metrics have the names of the Java bridge where the quantity is the same, but Kafka client metrics (`kafka_*`) do
   not exist, and response times are a histogram instead of a summary.
@@ -96,7 +103,7 @@ offsets are the same.
 | `authentication` type `custom` | With PLAIN, SCRAM or OAUTHBEARER; no Kerberos |
 | `http`, `http.cors`, `http.tls` | Yes, with the cipher suites and groups listed above |
 | `producer`, `consumer`, `adminClient`, `rack`, `template`, `resources`, probes | Yes, with the Kafka settings listed above |
-| `logging` | One level for everything: `logger.bridge.level`, or else `rootLogger.level`. A change applies after a restart |
+| `logging` | Levels per logger, with the Java logger names. Changes apply without a restart, within the `monitorInterval` the operator sets |
 | `metricsConfig` | Both types turn on the same metrics. Exporter rules and the allow list are ignored |
 | `tracing` type `opentelemetry` | Expected to work, as it uses the same `OTEL_*` variables, but not part of this test |
 | `jvmOptions` | Ignored |

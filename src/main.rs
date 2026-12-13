@@ -8,6 +8,7 @@ mod jaas;
 mod json;
 mod kafka;
 mod kubernetes;
+mod logging;
 mod metrics;
 mod oauth;
 mod openssl;
@@ -31,6 +32,9 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::config::Config;
 use crate::http::{App, Connection, PlainListener};
@@ -40,13 +44,22 @@ const DRAIN: Duration = Duration::from_secs(10);
 
 fn main() -> ExitCode {
     let path = config_path(std::env::args().skip(1));
-    let level = path.as_deref().and_then(config::log4j_level).unwrap_or("info");
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(level));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .with_ansi(std::io::stdout().is_terminal())
-        .init();
+    let format = tracing_subscriber::fmt::layer().with_target(false).with_ansi(std::io::stdout().is_terminal());
+    // RUST_LOG, for development, replaces the levels of the Log4j configuration.
+    let warnings = match EnvFilter::try_from_default_env() {
+        Ok(filter) => {
+            tracing_subscriber::registry().with(format.with_filter(filter)).init();
+            Vec::new()
+        }
+        Err(_) => {
+            let warnings = logging::init(path.as_deref());
+            tracing_subscriber::registry().with(format.with_filter(logging::Log4j)).init();
+            warnings
+        }
+    };
+    for w in warnings {
+        tracing::warn!("{w}");
+    }
     match run(path) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

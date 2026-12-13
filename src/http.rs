@@ -97,6 +97,69 @@ impl Op {
     fn is_management(self) -> bool {
         matches!(self, Op::Healthy | Op::Ready | Op::Metrics)
     }
+
+    /// Name of the operation in the log lines of the Java bridge.
+    fn java_name(self) -> &'static str {
+        match self {
+            Op::Send => "SEND",
+            Op::SendToPartition => "SEND_TO_PARTITION",
+            Op::CreateConsumer => "CREATE_CONSUMER",
+            Op::DeleteConsumer => "DELETE_CONSUMER",
+            Op::Subscribe => "SUBSCRIBE",
+            Op::Unsubscribe => "UNSUBSCRIBE",
+            Op::ListSubscriptions => "LIST_SUBSCRIPTIONS",
+            Op::ListTopics => "LIST_TOPICS",
+            Op::GetTopic => "GET_TOPIC",
+            Op::CreateTopic => "CREATE_TOPIC",
+            Op::ListPartitions => "LIST_PARTITIONS",
+            Op::GetPartition => "GET_PARTITION",
+            Op::GetOffsets => "GET_OFFSETS",
+            Op::Assign => "ASSIGN",
+            Op::Poll => "POLL",
+            Op::Commit => "COMMIT",
+            Op::Seek => "SEEK",
+            Op::SeekToBeginning => "SEEK_TO_BEGINNING",
+            Op::SeekToEnd => "SEEK_TO_END",
+            Op::Healthy => "HEALTHY",
+            Op::Ready => "READY",
+            Op::Openapi => "OPENAPI",
+            Op::Info => "INFO",
+            Op::Metrics => "METRICS",
+        }
+    }
+}
+
+/// Logs on the logger of an operation, `http.openapi.operation.<operationId>`, as the Java bridge does: its level
+/// can be set per operation. Tracing needs the target at compile time, hence one arm per operation.
+macro_rules! op_log {
+    ($level:ident, $op:expr, $($arg:tt)+) => {
+        match $op {
+            Op::Send => tracing::$level!(target: "http.openapi.operation.send", $($arg)+),
+            Op::SendToPartition => tracing::$level!(target: "http.openapi.operation.sendToPartition", $($arg)+),
+            Op::CreateConsumer => tracing::$level!(target: "http.openapi.operation.createConsumer", $($arg)+),
+            Op::DeleteConsumer => tracing::$level!(target: "http.openapi.operation.deleteConsumer", $($arg)+),
+            Op::Subscribe => tracing::$level!(target: "http.openapi.operation.subscribe", $($arg)+),
+            Op::Unsubscribe => tracing::$level!(target: "http.openapi.operation.unsubscribe", $($arg)+),
+            Op::ListSubscriptions => tracing::$level!(target: "http.openapi.operation.listSubscriptions", $($arg)+),
+            Op::ListTopics => tracing::$level!(target: "http.openapi.operation.listTopics", $($arg)+),
+            Op::GetTopic => tracing::$level!(target: "http.openapi.operation.getTopic", $($arg)+),
+            Op::CreateTopic => tracing::$level!(target: "http.openapi.operation.createTopic", $($arg)+),
+            Op::ListPartitions => tracing::$level!(target: "http.openapi.operation.listPartitions", $($arg)+),
+            Op::GetPartition => tracing::$level!(target: "http.openapi.operation.getPartition", $($arg)+),
+            Op::GetOffsets => tracing::$level!(target: "http.openapi.operation.getOffsets", $($arg)+),
+            Op::Assign => tracing::$level!(target: "http.openapi.operation.assign", $($arg)+),
+            Op::Poll => tracing::$level!(target: "http.openapi.operation.poll", $($arg)+),
+            Op::Commit => tracing::$level!(target: "http.openapi.operation.commit", $($arg)+),
+            Op::Seek => tracing::$level!(target: "http.openapi.operation.seek", $($arg)+),
+            Op::SeekToBeginning => tracing::$level!(target: "http.openapi.operation.seekToBeginning", $($arg)+),
+            Op::SeekToEnd => tracing::$level!(target: "http.openapi.operation.seekToEnd", $($arg)+),
+            Op::Healthy => tracing::$level!(target: "http.openapi.operation.healthy", $($arg)+),
+            Op::Ready => tracing::$level!(target: "http.openapi.operation.ready", $($arg)+),
+            Op::Openapi => tracing::$level!(target: "http.openapi.operation.openapi", $($arg)+),
+            Op::Info => tracing::$level!(target: "http.openapi.operation.info", $($arg)+),
+            Op::Metrics => tracing::$level!(target: "http.openapi.operation.metrics", $($arg)+),
+        }
+    };
 }
 
 struct BodyRule {
@@ -469,19 +532,6 @@ async fn serve(app: Arc<App>, path: &'static str, op: Op, request: Request) -> R
     let id = app.next_id.fetch_add(1, Ordering::Relaxed);
     let method = parts.method;
     let quiet = op.is_management();
-    if quiet {
-        tracing::debug!(
-            "[{id}] {op:?} Request: from {}, method = {method}, path = {}",
-            connection.peer,
-            parts.uri.path()
-        );
-    } else {
-        tracing::info!(
-            "[{id}] {op:?} Request: from {}, method = {method}, path = {}",
-            connection.peer,
-            parts.uri.path()
-        );
-    }
     let active = app.metrics.as_ref().filter(|_| !quiet).map(|m| {
         let gauge = m.active_requests.with_label_values(&[method.as_str(), path]);
         gauge.inc();
@@ -494,32 +544,32 @@ async fn serve(app: Arc<App>, path: &'static str, op: Op, request: Request) -> R
     let received = body.len();
     let call = Call { method, uri: parts.uri, path: params, query, headers: parts.headers, body, connection };
 
+    let (peer, uri_path, name) = (call.connection.peer, call.uri.path(), op.java_name());
     let response = match app.contract.validate(op, &call) {
-        Ok(body) => handle(&app, op, &call, body).await.unwrap_or_else(|response| response),
+        Ok(body) => {
+            op_log!(info, op, "[{id}] {name} Request: from {peer}, method = {}, path = {uri_path}", call.method);
+            op_log!(debug, op, "[{id}] {name} Request: headers = {:?}", call.headers);
+            let response = handle(&app, op, &call, body).await.unwrap_or_else(|response| response);
+            let status = response.status();
+            let reason = status.canonical_reason().unwrap_or_default();
+            op_log!(info, op, "[{id}] {name} Response: statusCode = {}, message = {reason}", status.as_u16());
+            op_log!(debug, op, "[{id}] {name} Response: headers = {:?}", response.headers());
+            response
+        }
+        // The Java bridge rejects these before the operation, on the logger of the HTTP server.
         Err(response) => {
-            tracing::error!("[{id}] {op:?} Request is not valid");
+            tracing::error!("[{id}] Request: from {peer}, method = {}, path = {uri_path}", call.method);
+            let message = response.extensions().get::<ErrorMessage>().map_or("", |m| m.0.as_str());
+            tracing::error!("[{id}] Response: statusCode = {}, message = {message} ", response.status().as_u16());
             response
         }
     };
 
     drop(active);
     let status = response.status();
-    let reason = status.canonical_reason().unwrap_or_default();
-    if quiet {
-        tracing::debug!("[{id}] {op:?} Response: statusCode = {}, message = {reason}", status.as_u16());
-    } else {
-        tracing::info!("[{id}] {op:?} Response: statusCode = {}, message = {reason}", status.as_u16());
-        if let Some(m) = &app.metrics {
-            let sent = response.body().size_hint().exact().unwrap_or(0);
-            m.request_done(
-                call.method.as_str(),
-                path,
-                status.as_u16(),
-                started.elapsed().as_secs_f64(),
-                received,
-                sent,
-            );
-        }
+    if let (false, Some(m)) = (quiet, &app.metrics) {
+        let sent = response.body().size_hint().exact().unwrap_or(0);
+        m.request_done(call.method.as_str(), path, status.as_u16(), started.elapsed().as_secs_f64(), received, sent);
     }
     response
 }
@@ -987,8 +1037,14 @@ fn kafka_json(status: StatusCode, body: &(impl Serialize + ?Sized)) -> Response 
     respond(status, Some(KAFKA_JSON), json::to_vec(body))
 }
 
+/// Message of an error answer, for the log.
+#[derive(Clone)]
+struct ErrorMessage(String);
+
 fn error(status: StatusCode, message: &str) -> Response {
-    kafka_json(status, &ErrorBody::new(status.as_u16(), message))
+    let mut response = kafka_json(status, &ErrorBody::new(status.as_u16(), message));
+    response.extensions_mut().insert(ErrorMessage(message.to_owned()));
+    response
 }
 
 fn validation_error(message: &str) -> Response {

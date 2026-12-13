@@ -208,22 +208,6 @@ fn provide<'a>(
     }
 }
 
-/// Log level of the bridge in the Log4j 2 file that the Strimzi operator mounts next to the configuration.
-pub fn log4j_level(config_file: &Path) -> Option<&'static str> {
-    let file = config_file.with_file_name("log4j2.properties");
-    let p = parse_properties(&std::fs::read_to_string(file).ok()?);
-    let level = p.get("logger.bridge.level").or_else(|| p.get("rootLogger.level"))?;
-    match level.trim().to_ascii_uppercase().as_str() {
-        "OFF" => Some("off"),
-        "FATAL" | "ERROR" => Some("error"),
-        "WARN" => Some("warn"),
-        "INFO" => Some("info"),
-        "DEBUG" => Some("debug"),
-        "TRACE" | "ALL" => Some("trace"),
-        _ => None,
-    }
-}
-
 fn load_tls(p: &Props) -> Result<Tls, String> {
     let get = |k: &str| p.get(&format!("http.ssl.{k}"));
     let read = |path: &String| std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"));

@@ -2,7 +2,8 @@
 # Starts/stops one isolated stack (network + Kafka broker + bridge) per implementation.
 #   lab/stack.sh up java|rust [properties-file]
 #   lab/stack.sh down java|rust
-# Optional environment: BRIDGE_CPUS, BRIDGE_MEM, BRIDGE_CPUSET, KAFKA_CPUSET, BRIDGE_ENV ("K=V K=V"),
+# Optional environment: BRIDGE_CPUS, BRIDGE_MEM, BRIDGE_CPUSET, KAFKA_CPUSET, BRIDGE_ENV ("K=V K=V"), BRIDGE_LOG4J
+# (a Log4j 2 properties file for the bridge),
 # JAVA_IMAGE, RUST_IMAGE. KAFKA_SECURE=1 adds authorization and two TLS listeners to the broker: 9094 with SASL
 # (users bridge/bridge-secret) and 9095 with client certificates. KAFKA_OAUTH=1 (with KAFKA_SECURE=1) also starts
 # Keycloak, shared by both stacks as http://keycloak:8080 and https://keycloak:8443 (realm kbrs, see lab/oauth), and
@@ -121,6 +122,10 @@ start_bridge() {
   podman rm -f "$bridge" >/dev/null 2>&1 || true
   local certs=(); [ -d "$ROOT/lab/certs" ] && certs=(-v "$ROOT/lab/certs:/certs:ro")
   local envs=(); for e in ${BRIDGE_ENV:-}; do envs+=(-e "${e//@/ }"); done  # "@" stands for a space inside a value
+  if [ -n "${BRIDGE_LOG4J:-}" ]; then  # the folder is mounted, so that changes to the file are seen
+    envs+=(-v "$(cd "$(dirname "$BRIDGE_LOG4J")" && pwd):/logging:ro"
+           -e "KAFKA_BRIDGE_LOG4J_OPTS=-Dlog4j2.configurationFile=file:/logging/$(basename "$BRIDGE_LOG4J")")
+  fi
   podman run -d --name "$bridge" --network "$net" -p "$api:8080" -p "$mgmt:8081" \
     ${BRIDGE_CPUS:+--cpus "$BRIDGE_CPUS"} ${BRIDGE_MEM:+--memory "$BRIDGE_MEM"} \
     ${BRIDGE_CPUSET:+--cpuset-cpus "$BRIDGE_CPUSET"} \
