@@ -7,7 +7,7 @@ configuration file as the Rust bridge. Each bridge has its own network and broke
 
 | Suite | Checks | Identical | Accepted | Unexplained |
 |---|---:|---:|---:|---:|
-| `conformance/run.py` | 349 | 343 | 6 | 0 |
+| `conformance/run.py` | 403 | 397 | 6 | 0 |
 | `conformance/variants.py` | 282 | 267 | 15 | 0 |
 
 A check compares status code, content type and body byte for byte. Only UUIDs, the current time and the order of
