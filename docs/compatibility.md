@@ -8,15 +8,16 @@ configuration file as the Rust bridge. Each bridge has its own network and broke
 | Suite | Checks | Identical | Accepted | Unexplained |
 |---|---:|---:|---:|---:|
 | `conformance/run.py` | 349 | 343 | 6 | 0 |
-| `conformance/variants.py` | 196 | 188 | 8 | 0 |
+| `conformance/variants.py` | 282 | 267 | 15 | 0 |
 
 A check compares status code, content type and body byte for byte. Only UUIDs, the current time and the order of
 lists that Java returns in hash order are normalized. Side effects (records with partition, offset, headers and
 timestamp, committed offsets, group state, topics) are read with Kafka's command line tools, not through the bridge.
 
 - **`run.py`**: routing, OpenAPI document, topic administration, request validation with all error texts, JSON, text
-  and binary records, polling, limits, commits, automatic commits, seeks, subscriptions and patterns, rebalances,
-  `Forwarded` and `X-Forwarded-*` headers. It gives the same result with `bridge.producer.mode=per-connection`.
+  and binary records, polling, limits, commits, automatic commits, `auto.offset.reset=by_duration`, seeks,
+  subscriptions and patterns, rebalances, `Forwarded` and `X-Forwarded-*` headers. It gives the same result with
+  `bridge.producer.mode=per-connection`.
 - **`variants.py`**: CORS, disabled producer or consumer, idle consumer timeout, HTTPS with TLS 1.2 and 1.3, HTTP/2,
   cipher suites and named groups of the API server and which of them a client gets,
   Kafka over TLS with SCRAM-SHA-512, SCRAM-SHA-256, PLAIN and client certificates, `ssl.enabled.protocols`,
@@ -57,7 +58,6 @@ The bridge refuses to start with these settings, rather than ignoring them, exce
   other than its own, and `BrokerJwtValidator` on the client.
 - JCEKS key stores. JKS, PKCS#12 and PEM work.
 - Kafka config providers other than environment, file, directory, Kubernetes Secret and Kubernetes ConfigMap.
-- `auto.offset.reset=by_duration:…`: creating the consumer fails with 422.
 - Kafka client settings without a librdkafka equivalent are ignored with a warning in the log.
 
 Other limits:

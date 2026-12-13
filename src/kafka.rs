@@ -192,9 +192,10 @@ pub fn client_config(role: Role, props: &Props) -> Result<ClientConfig, String> 
     if role == Role::Consumer {
         c.set(
             "auto.offset.reset",
-            match props.get("auto.offset.reset").map(String::as_str) {
+            match props.get("auto.offset.reset").map(|v| v.trim()) {
                 Some("earliest") => "earliest",
-                Some("none") => "error",
+                // The bridge resets by time itself.
+                Some(v) if v == "none" || v.starts_with("by_duration:") => "error",
                 _ => "latest",
             },
         );

@@ -30,6 +30,8 @@ pub type Partition = (String, i32);
 enum Position {
     /// Committed offset, or the reset policy without one.
     Initial,
+    /// The reset policy, after the position went out of range.
+    Reset,
     Beginning,
     End,
     At(i64),
@@ -47,6 +49,8 @@ enum Reset {
     Earliest,
     Latest,
     None,
+    /// The first record not older than this, or the end.
+    ByDuration(Duration),
 }
 
 struct Shared {
@@ -164,26 +168,45 @@ impl Shared {
         let mut wanted = wanted.clone();
         let initial: Vec<Partition> =
             wanted.iter().filter(|(_, p)| **p == Position::Initial).map(|(k, _)| k.clone()).collect();
+        // Partitions the reset policy decides for.
+        let mut by_policy: Vec<Partition> =
+            wanted.iter().filter(|(_, p)| **p == Position::Reset).map(|(k, _)| k.clone()).collect();
         if !initial.is_empty() {
             let query = list(initial.iter().map(|p| (p, Offset::Invalid))).map_err(ResolveError::Kafka)?;
             let committed = client.committed_offsets(query, timeout).map_err(ResolveError::Kafka)?;
-            let mut undefined = Vec::new();
             for e in committed.elements() {
                 e.error().map_err(ResolveError::Kafka)?;
                 let partition = (e.topic().to_owned(), e.partition());
-                let position = match (e.offset(), self.reset) {
-                    (Offset::Offset(o), _) => Position::At(o),
-                    (_, Reset::Earliest) => Position::Beginning,
-                    (_, Reset::Latest) => Position::End,
-                    (_, Reset::None) => {
-                        undefined.push(partition);
-                        continue;
+                match e.offset() {
+                    Offset::Offset(o) => {
+                        wanted.insert(partition, Position::At(o));
                     }
-                };
-                wanted.insert(partition, position);
+                    _ => by_policy.push(partition),
+                }
             }
-            if !undefined.is_empty() {
-                return Err(ResolveError::NoOffset(undefined));
+        }
+        match self.reset {
+            _ if by_policy.is_empty() => {}
+            Reset::Earliest | Reset::Latest => {
+                let position = if self.reset == Reset::Earliest { Position::Beginning } else { Position::End };
+                wanted.extend(by_policy.into_iter().map(|p| (p, position)));
+            }
+            Reset::None => return Err(ResolveError::NoOffset(by_policy)),
+            Reset::ByDuration(age) => {
+                // As the Java client computes it; before 1970 every record is newer.
+                let since = SystemTime::now().checked_sub(age).and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+                let since = since.map_or(0, |d| d.as_millis() as i64);
+                let query = list(by_policy.iter().map(|p| (p, Offset::Offset(since)))).map_err(ResolveError::Kafka)?;
+                let found = client.offsets_for_times(query, timeout).map_err(ResolveError::Kafka)?;
+                for e in found.elements() {
+                    e.error().map_err(ResolveError::Kafka)?;
+                    let position = match e.offset() {
+                        Offset::Offset(o) if o >= 0 => Position::At(o),
+                        // No record that recent.
+                        _ => Position::End,
+                    };
+                    wanted.insert((e.topic().to_owned(), e.partition()), position);
+                }
             }
         }
         wanted
@@ -191,7 +214,7 @@ impl Shared {
             .map(|(p, position)| {
                 let offset = match position {
                     Position::At(o) => o,
-                    Position::Beginning | Position::End | Position::Initial => {
+                    Position::Beginning | Position::End | Position::Initial | Position::Reset => {
                         let (low, high) = client.fetch_watermarks(&p.0, p.1, timeout).map_err(ResolveError::Kafka)?;
                         if position == Position::End { high } else { low }
                     }
@@ -219,6 +242,77 @@ impl Shared {
             tracing::warn!("Automatic offset commit failed: {e}");
         }
     }
+}
+
+/// A duration as Java's `Duration.parse` reads it (ISO-8601 `PnDTnHnMn.nS`), if it is not negative.
+fn java_duration(text: &str) -> Option<Duration> {
+    let (negative, rest) = match text.as_bytes().first()? {
+        b'-' => (true, &text[1..]),
+        b'+' => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let rest = rest.strip_prefix(['P', 'p'])?;
+    let (date, time) = match rest.find(['T', 't']) {
+        Some(i) => (&rest[..i], Some(&rest[i + 1..])),
+        None => (rest, None),
+    };
+    // A signed decimal number followed by its unit letter, in this order of units.
+    fn fields<'a>(mut text: &'a str, units: &[char]) -> Option<Vec<(char, &'a str)>> {
+        let mut out = Vec::new();
+        let mut allowed = units.iter();
+        while !text.is_empty() {
+            let end = text.find(|c: char| c.is_ascii_alphabetic())?;
+            let unit = text[end..].chars().next()?.to_ascii_uppercase();
+            allowed.find(|u| **u == unit)?;
+            out.push((unit, &text[..end]));
+            text = &text[end + 1..];
+        }
+        Some(out)
+    }
+    let integer = |n: &str| -> Option<i128> {
+        let digits = n.strip_prefix(['+', '-']).unwrap_or(n);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let value: i128 = digits.parse().ok().filter(|v: &i128| *v <= i64::MAX as i128 + 1)?;
+        Some(if n.starts_with('-') { -value } else { value })
+    };
+    let date = fields(date, &['D'])?;
+    let time = match time {
+        Some(t) => Some(fields(t, &['H', 'M', 'S']).filter(|f| !f.is_empty())?),
+        None => None,
+    };
+    if date.is_empty() && time.is_none() {
+        return None;
+    }
+    let mut nanos: i128 = 0;
+    for (unit, n) in date.into_iter().chain(time.into_iter().flatten()) {
+        nanos += match unit {
+            'D' => integer(n)? * 86_400_000_000_000,
+            'H' => integer(n)? * 3_600_000_000_000,
+            'M' => integer(n)? * 60_000_000_000,
+            _ => {
+                let (whole, fraction) = match n.find(['.', ',']) {
+                    Some(i) => (&n[..i], &n[i + 1..]),
+                    None => (n, ""),
+                };
+                if fraction.len() > 9 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let seconds = integer(whole)?;
+                let fraction: i128 = format!("{fraction:0<9}").parse().ok()?;
+                seconds * 1_000_000_000 + if whole.starts_with('-') { -fraction } else { fraction }
+            }
+        };
+    }
+    if negative {
+        nanos = -nanos;
+    }
+    // Java keeps whole seconds in a long.
+    if nanos.div_euclid(1_000_000_000) > i64::MAX as i128 || nanos < 0 {
+        return None;
+    }
+    Some(Duration::new((nanos / 1_000_000_000) as u64, (nanos % 1_000_000_000) as u32))
 }
 
 fn partitions_of(tpl: &TopicPartitionList) -> Vec<Partition> {
@@ -289,13 +383,12 @@ impl Consumer {
         let invalid = |m: String| (422, m);
         let get = |k: &str| props.get(k).map(String::as_str);
         let bad = |k: &str, v: &str, why: &str| (422, format!("Invalid value {v} for configuration {k}: {why}"));
-        let reset = match get("auto.offset.reset").unwrap_or("latest") {
+        // Kafka trims string settings.
+        let reset = match get("auto.offset.reset").map_or("latest", str::trim) {
             "earliest" => Reset::Earliest,
             "latest" => Reset::Latest,
             "none" => Reset::None,
-            v if v.starts_with("by_duration:") => {
-                return Err(bad("auto.offset.reset", v, "by_duration is not supported by this bridge"));
-            }
+            v if let Some(age) = v.strip_prefix("by_duration:").and_then(java_duration) => Reset::ByDuration(age),
             v => {
                 return Err(bad(
                     "auto.offset.reset",
@@ -482,6 +575,13 @@ impl Consumer {
                         failure = records::append_message(&mut out, format, &m).err();
                     }
                 }
+                Some(Err(e))
+                    if matches!(self.shared.reset, Reset::ByDuration(_))
+                        && e.rdkafka_error_code() == Some(Code::AutoOffsetReset) =>
+                {
+                    // librdkafka has no reset by time: it stops at the out of range position and the bridge seeks.
+                    self.reset_out_of_range(deadline.saturating_duration_since(Instant::now()))?;
+                }
                 Some(Err(e)) => {
                     if let Some(message) = self.fatal(&e) {
                         return Err(internal(message));
@@ -585,6 +685,61 @@ impl Consumer {
         };
         result.map_err(|e| internal(e.to_string()))?;
         self.manual_started = self.manual;
+        let mut slots = self.shared.slots();
+        for (p, offset) in offsets {
+            slots.insert(p, Slot { position: Position::At(offset), applied: true });
+        }
+        Ok(())
+    }
+
+    /// Moves the partitions whose position is out of range to where the reset policy says. librdkafka stopped fetching
+    /// them, which a seek does not undo: they are assigned again.
+    fn reset_out_of_range(&mut self, timeout: Duration) -> Result<(), Failure> {
+        let timeout = timeout.max(Duration::from_secs(1));
+        let positions: Vec<(Partition, i64)> = self
+            .shared
+            .slots()
+            .iter()
+            .filter_map(|(p, s)| match s.position {
+                Position::At(o) => Some((p.clone(), o)),
+                _ => None,
+            })
+            .collect();
+        let mut stopped = BTreeMap::new();
+        for (p, offset) in positions {
+            let Ok((low, high)) = self.client.fetch_watermarks(&p.0, p.1, timeout) else { continue };
+            if offset < low || offset > high {
+                tracing::info!("Resetting offset for partition {}-{}: {offset} is out of range", p.0, p.1);
+                stopped.insert(p, Position::Reset);
+            }
+        }
+        if stopped.is_empty() {
+            return Ok(());
+        }
+        let offsets = self.shared.resolve(&self.client, &stopped, timeout).map_err(|e| internal(e.message()))?;
+        let fail = |e: KafkaError| internal(e.to_string());
+        if matches!(self.client.rebalance_protocol(), RebalanceProtocol::Cooperative) {
+            let restart = list(offsets.iter().map(|(p, o)| (p, Offset::Offset(*o)))).map_err(fail)?;
+            self.client.incremental_unassign(&restart).map_err(fail)?;
+            self.client.incremental_assign(&restart).map_err(fail)?;
+        } else {
+            // The whole assignment, the other partitions where they are.
+            let current = self.client.assignment().map_err(fail)?;
+            let slots = self.shared.slots();
+            let all: Vec<(Partition, Offset)> = partitions_of(&current)
+                .into_iter()
+                .map(|p| {
+                    let offset = match (offsets.get(&p).copied(), slots.get(&p).map(|s| s.position)) {
+                        (Some(o), _) | (None, Some(Position::At(o))) => Offset::Offset(o),
+                        _ => Offset::Invalid,
+                    };
+                    (p, offset)
+                })
+                .collect();
+            drop(slots);
+            let tpl = list(all.iter().map(|(p, o)| (p, *o))).map_err(fail)?;
+            self.client.assign(&tpl).map_err(fail)?;
+        }
         let mut slots = self.shared.slots();
         for (p, offset) in offsets {
             slots.insert(p, Slot { position: Position::At(offset), applied: true });
@@ -754,4 +909,44 @@ impl Instance {
 
 fn now_millis() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_like_java() {
+        let d = |s| java_duration(s).map(|d| d.as_millis());
+        assert_eq!(d("PT1H"), Some(3_600_000));
+        assert_eq!(d("P1DT2H3M4.5S"), Some(93_784_500));
+        assert_eq!(d("pt10m"), Some(600_000));
+        assert_eq!(d("PT0.001S"), Some(1));
+        assert_eq!(d("PT1,5S"), Some(1500));
+        assert_eq!(d("P2D"), Some(172_800_000));
+        assert_eq!(d("PT0S"), Some(0));
+        // Signs inside, as long as the total is not negative.
+        assert_eq!(d("PT2H-30M"), Some(5_400_000));
+        assert_eq!(d("-PT-1H"), Some(3_600_000));
+        assert_eq!(d("PT-0.5S"), None);
+        for bad in [
+            "",
+            "P",
+            "PT",
+            "P1DT",
+            "1H",
+            "PT1D",
+            "PT1M1H",
+            "PT1H1H",
+            "PT1.5H",
+            "PT1.1234567891S",
+            "-PT1S",
+            "P1W",
+            "PT 1H",
+            "PT1H ",
+            "PT99999999999999999999H",
+        ] {
+            assert_eq!(java_duration(bad), None, "{bad}");
+        }
+    }
 }

@@ -152,7 +152,7 @@ class Runner:
     # -- scenario ------------------------------------------------------------------------------------------
     def scenario(self):
         for s in ("info", "routing", "admin", "validation", "produce", "consume", "consumer_errors",
-                  "offsets", "seek", "subscriptions", "edge", "forwarded"):
+                  "offsets", "by_duration", "seek", "subscriptions", "edge", "forwarded"):
             getattr(self, "s_" + s)()
         return self.results
 
@@ -480,6 +480,62 @@ class Runner:
         self.http("offsets.latest.produce", "POST", f"/topics/{t}/partitions/0", {"records": [{"value": "new"}]}, TEXT)
         self.drain("offsets.latest.records", base, TEXT, 1)
         self.http("offsets.latest.delete", "DELETE", base)
+
+    def s_by_duration(self):
+        """auto.offset.reset=by_duration: the first record not older than the duration, or the end."""
+        g = f"cd-{self.run}"
+        self.create_topic("dur", 2)
+        self.create_topic("dur-empty", 1)
+        t, empty = self.topic("dur"), self.topic("dur-empty")
+        # Timestamps relative to the clock of the containers, which may differ from this machine's.
+        now = int(subprocess.run(["podman", "exec", self.t["kafka"], "date", "+%s%3N"], capture_output=True, text=True,
+                                 check=True).stdout)
+        hour = 3_600_000
+        records = lambda p, ages: {"records": [{"value": f"p{p}-{a}h", "partition": p, "timestamp": now - a * hour}
+                                               for a in ages]}
+        self.http("dur.seed-0", "POST", f"/topics/{t}", records(0, [3, 2]), TEXT)
+        self.http("dur.seed-0-recent", "POST", f"/topics/{t}", {"records": [
+            {"value": f"p0-{m}m", "partition": 0, "timestamp": now - m * 60_000} for m in (20, 10)]}, TEXT)
+        self.http("dur.seed-1", "POST", f"/topics/{t}", records(1, [5]), TEXT)
+        for case, duration, want in (("hour", "PT1H", 2), ("day", "P1D", 5), ("minute", "PT1M", 0),
+                                     ("mixed", "PT2H30M", 3), ("trimmed", " PT15M", 1)):
+            reset = f"by_duration:{duration}" if case != "trimmed" else " by_duration:PT15M "
+            base = self.consumer(f"dur.{case}.create", f"{g}-{case}", "c", "text", **{"auto.offset.reset": reset})
+            self.http(f"dur.{case}.subscribe", "POST", base + "/subscription", {"topics": [t]}, V2)
+            self.drain(f"dur.{case}.records", base, TEXT, want, tries=60 if want else 6)
+            self.http(f"dur.{case}.delete", "DELETE", base)
+        # Nothing that recent, or nothing at all: the end, so only new records are read.
+        base = self.consumer("dur.empty.create", f"{g}-empty", "c", "text", **{"auto.offset.reset": "by_duration:P7D"})
+        self.http("dur.empty.subscribe", "POST", base + "/subscription", {"topics": [empty]}, V2)
+        self.drain("dur.empty.nothing", base, TEXT, 0, tries=6)
+        self.http("dur.empty.produce", "POST", f"/topics/{empty}", {"records": [{"value": "new"}]}, TEXT)
+        self.drain("dur.empty.records", base, TEXT, 1)
+        self.http("dur.empty.delete", "DELETE", base)
+        # A committed offset wins over the policy.
+        base = self.consumer("dur.committed.create", f"{g}-committed", "c", "text", **{"auto.offset.reset": "by_duration:P1D"})
+        self.http("dur.committed.commit", "POST", base + "/offsets",
+                  {"offsets": [{"topic": t, "partition": 0, "offset": 3}, {"topic": t, "partition": 1, "offset": 1}]}, V2)
+        self.http("dur.committed.subscribe", "POST", base + "/subscription", {"topics": [t]}, V2)
+        self.drain("dur.committed.records", base, TEXT, 1)
+        self.http("dur.committed.delete", "DELETE", base)
+        # Out of range: the policy applies again.
+        base = self.consumer("dur.range.create", f"{g}-range", "c", "text", **{"auto.offset.reset": "by_duration:PT1H"})
+        self.http("dur.range.assign", "POST", base + "/assignments", {"partitions": [{"topic": t, "partition": 0}]}, V2)
+        self.drain("dur.range.records", base, TEXT, 2)
+        self.http("dur.range.seek", "POST", base + "/positions", {"offsets": [{"topic": t, "partition": 0, "offset": 1000}]}, V2)
+        self.drain("dur.range.again", base, TEXT, 2)
+        self.http("dur.range.delete", "DELETE", base)
+        base = self.consumer("dur.range-sub.create", f"{g}-range-sub", "c", "text", **{"auto.offset.reset": "by_duration:PT1H"})
+        self.http("dur.range-sub.subscribe", "POST", base + "/subscription", {"topics": [t]}, V2)
+        self.drain("dur.range-sub.records", base, TEXT, 2)
+        self.http("dur.range-sub.seek", "POST", base + "/positions", {"offsets": [{"topic": t, "partition": 1, "offset": 1000}]}, V2)
+        self.http("dur.range-sub.produce", "POST", f"/topics/{t}", {"records": [{"value": "p1-new", "partition": 1}]}, TEXT)
+        self.drain("dur.range-sub.again", base, TEXT, 1)
+        self.http("dur.range-sub.delete", "DELETE", base)
+        for case, value in (("negative", "by_duration:PT-1H"), ("no-p", "by_duration:1H"), ("empty", "by_duration:"),
+                            ("upper", "BY_DURATION:PT1H"), ("space", "by_duration: PT1H"), ("weeks", "by_duration:P1W"),
+                            ("overflow", "by_duration:PT99999999999999999999H")):
+            self.http(f"dur.invalid.{case}", "POST", f"/consumers/{g}", {"name": case, "auto.offset.reset": value}, V2)
 
     def s_seek(self):
         self.create_topic("seek", 1)
