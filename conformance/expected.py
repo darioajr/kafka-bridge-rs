@@ -6,7 +6,7 @@ ACCEPTED = {
     "seek.empty-body": "same status; readable message instead of the text of a Java NullPointerException",
     "offsets.commit-negative": "same status; JSON error like every other error instead of plain text",
     "seek.missing-partition-prop": "same status; JSON error like every other error instead of plain text",
-    "edge.odd.side-effect": "librdkafka replaces an explicit record timestamp of 0 with the current time",
+    "edge.odd.side-effect": "librdkafka replaces an explicit record timestamp of 0 with the current time; its API cannot send 0",
     "httpstls.groups-p384.tls13.p256": "both refuse a TLS 1.3 client without a common group; the JDK sends unexpected_message, rustls handshake_failure",
     "httpstls.groups-p384.tls13.x25519": "both refuse a TLS 1.3 client without a common group; the JDK sends unexpected_message, rustls handshake_failure",
     "httpstls.groups-space.tls13.x25519": "both refuse a TLS 1.3 client without a common group; the JDK sends unexpected_message, rustls handshake_failure",
@@ -23,5 +23,4 @@ ACCEPTED = {
     "stores.trust-p12-no-password.delete": "a PKCS12 trust store without its password stops the start; Java starts without any of its encrypted certificates and every Kafka request fails",
     "metrics.jmx.kafka": "the Rust series are a subset of Java's: librdkafka has no consumer records per fetch request nor retries per topic, and Java also counts the separate connection of its group coordinator (node-id node-+1)",
     "metrics.reporter.kafka": "the Rust series are a subset of Java's: librdkafka has no consumer records per fetch request nor retries per topic, and Java also counts the separate connection of its group coordinator (node-id node-+1)",
-    "shutdown.exit": "0 after a clean stop; the JVM always exits with 143 on SIGTERM",
 }

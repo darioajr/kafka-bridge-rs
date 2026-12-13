@@ -814,6 +814,27 @@ rules:
         self.record("badpassword.poll", {"status": r.status, "body": data.decode()})
         self.http("badpassword.delete", "DELETE", base)
 
+    def v_exit(self):
+        """Exit codes: after other signals that stop the JVM, and when the bridge cannot start."""
+        container = f"kbrs-bridge-{self.name}"
+
+        def exit_code():
+            subprocess.run(["podman", "wait", container], capture_output=True, timeout=60)
+            out = subprocess.run(["podman", "inspect", "-f", "{{.State.ExitCode}}", container], capture_output=True,
+                                 text=True)
+            return out.stdout.strip()
+
+        for signal_name in ("INT", "HUP"):
+            self.start({})
+            subprocess.run(["podman", "kill", "-s", signal_name, container], capture_output=True)
+            self.record(f"exit.sig{signal_name.lower()}", {"code": exit_code()})
+        failures = {"missing-exporter-config": {"bridge.metrics": "jmxPrometheusExporter",
+                                                "bridge.metrics.exporter.config.path": "/nowhere.yaml"},
+                    "port-in-use": {"http.management.port": "8080"}}
+        for case, props in failures.items():
+            self.start(props, wait_ready=False)
+            self.record(f"exit.{case}", {"code": exit_code()})
+
     def v_shutdown(self):
         """SIGTERM while a poll is waiting: is it answered, and are positions of auto-committing consumers kept?"""
         self.start({})

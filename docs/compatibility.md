@@ -22,7 +22,8 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
   cipher suites and named groups of the API server and which of them a client gets,
   Kafka over TLS with SCRAM-SHA-512, SCRAM-SHA-256, PLAIN and client certificates, `ssl.enabled.protocols`,
   `ssl.protocol` and `ssl.cipher.suites` of the Kafka clients, including combinations that leave nothing to
-  negotiate, wrong password, denied topics and groups, and SIGTERM with a request in progress.
+  negotiate, wrong password, denied topics and groups, SIGTERM with a request in progress, and the exit codes
+  after SIGTERM, SIGINT and SIGHUP (those of the JVM: 143, 130, 129) and after a failed start.
   OAUTHBEARER against Keycloak with the Strimzi OAuth library: client secret over HTTP and HTTPS, password grant,
   scope and audience, refresh token, fixed access token, client assertion, and a wrong secret; and with the Kafka
   client's own handler: client secret in the JAAS options or in settings, a signed client assertion, and a token
@@ -46,8 +47,7 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
 | `GET /` | Its version | Its own version |
 | Produce or seek with `{}` as body | 422 or 500 with the text of a `NullPointerException` | Same status, readable message |
 | Commit of a negative offset, seek without partition number | 500, plain text | 500, JSON error like all others |
-| Record with `"timestamp": 0` | Stored as 0 | Stored as the current time, because librdkafka reads 0 as "not set" |
-| Exit code after SIGTERM | 143 | 0 |
+| Record with `"timestamp": 0` | Stored as 0 | Stored as the current time: librdkafka reads 0 as "not set" when it creates the record, and its API has no other way to pass a timestamp (Kafka refuses negative ones) |
 | Unknown name in `http.ssl.enabled.cipher.suites` | Starts, then fails every TLS handshake | Refuses to start |
 | TLS 1.3 client without a group in common | Alert `unexpected_message` | Alert `handshake_failure` |
 | PKCS#12 trust store without `ssl.truststore.password` | Starts without any of its certificates, which are encrypted; every Kafka request fails | Refuses to start |

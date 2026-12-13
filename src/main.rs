@@ -63,7 +63,7 @@ fn main() -> ExitCode {
         tracing::warn!("{w}");
     }
     match run(path) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(e) => {
             tracing::error!("Error starting the bridge: {e}");
             ExitCode::FAILURE
@@ -71,7 +71,8 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(path: Option<PathBuf>) -> Result<(), String> {
+/// Runs the bridge until a signal stops it. Returns the exit code of the JVM for that signal (128 + its number).
+fn run(path: Option<PathBuf>) -> Result<u8, String> {
     tracing::info!("Kafka Bridge RS {} is starting", env!("CARGO_PKG_VERSION"));
     let path = path.ok_or("usage: kafka-bridge-rs --config-file <path>")?;
     let env = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
@@ -102,7 +103,7 @@ fn config_path(mut args: impl Iterator<Item = String>) -> Option<PathBuf> {
     }
 }
 
-async fn serve(config: Config) -> Result<(), String> {
+async fn serve(config: Config) -> Result<u8, String> {
     let tracer = if config.tracing { telemetry::init() } else { None };
     let bind = |port: u16| {
         let address = format!("{}:{port}", config.host);
@@ -128,12 +129,16 @@ async fn serve(config: Config) -> Result<(), String> {
     servers.spawn(listen(PlainListener(management), http::router(app.clone(), true), stopping));
     tokio::spawn(app.clone().close_idle_consumers());
 
+    // The JVM runs its shutdown hooks on these signals, then exits with 128 + the signal number.
     let mut terminate = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
-    tokio::select! {
-        _ = terminate.recv() => {}
-        _ = tokio::signal::ctrl_c() => {}
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+    let mut hangup = signal(SignalKind::hangup()).map_err(|e| e.to_string())?;
+    let code = tokio::select! {
+        _ = terminate.recv() => 143,
+        _ = interrupt.recv() => 130,
+        _ = hangup.recv() => 129,
         Some(result) = servers.join_next() => return Err(format!("a server stopped unexpectedly: {result:?}")),
-    }
+    };
 
     tracing::info!("Stopping, waiting for requests in progress");
     drop(stop);
@@ -148,7 +153,7 @@ async fn serve(config: Config) -> Result<(), String> {
         tracing::warn!("Cannot flush traces: {e}");
     }
     tracing::info!("HTTP bridge has been shut down");
-    Ok(())
+    Ok(code)
 }
 
 async fn listen<L>(listener: L, router: Router, mut stopping: watch::Receiver<()>) -> std::io::Result<()>
