@@ -8,7 +8,7 @@ configuration file as the Rust bridge. Each bridge has its own network and broke
 | Suite | Checks | Identical | Accepted | Unexplained |
 |---|---:|---:|---:|---:|
 | `conformance/run.py` | 403 | 397 | 6 | 0 |
-| `conformance/variants.py` | 282 | 267 | 15 | 0 |
+| `conformance/variants.py` | 306 | 291 | 15 | 0 |
 
 A check compares status code, content type and body byte for byte. Only UUIDs, the current time and the order of
 lists that Java returns in hash order are normalized. Side effects (records with partition, offset, headers and
@@ -87,8 +87,18 @@ Other limits:
   `http.openapi.operation.<operationId>` (request and response lines); librdkafka logs on
   `org.apache.kafka.clients.NetworkClient`. Their messages are not those of Java. `FATAL` turns a logger off.
 - JSON may be nested 128 levels deep.
-- Metrics have the names of the Java bridge where the quantity is the same, but Kafka client metrics (`kafka_*`) do
-  not exist, and response times are a histogram instead of a summary.
+- Metrics have the names of the Java bridge where the quantity is the same; response times are a histogram instead of
+  a summary.
+- Kafka client metrics come from librdkafka's statistics (every 5 seconds) and from the bridge's own counts of records.
+  They have the names, labels and types of the Java client, through the rules of the JMX exporter
+  (`strimzi_bridge_kafka_*`, including the odd labels that its greedy rules produce, such as
+  `topic="t, partition=0"`) or of Strimzi's reporter (`kafka_*`, filtered by
+  `prometheus.metrics.reporter.allowlist`; with `strimziMetricsReporter` and no `kafka.metric.reporters`, the
+  defaults of the Java bridge apply). About 60 of the Java metrics have an equivalent: connections, requests, bytes,
+  latency, records sent, failed and consumed, batches, buffer, lag and lead, rebalances, joins, heartbeats and
+  commits. The others, such as I/O ratios, authentication counts, transaction times, fetch sizes and app-info
+  versions, do not exist. A consumer's statistics arrive while it is polled. The admin client has no JMX series, as in
+  Java, whose rules do not match its domain.
 
 ## Strimzi Cluster Operator
 
@@ -104,7 +114,7 @@ offsets are the same.
 | `http`, `http.cors`, `http.tls` | Yes, with the cipher suites and groups listed above |
 | `producer`, `consumer`, `adminClient`, `rack`, `template`, `resources`, probes | Yes, with the Kafka settings listed above |
 | `logging` | Levels per logger, with the Java logger names. Changes apply without a restart, within the `monitorInterval` the operator sets |
-| `metricsConfig` | Both types turn on the same metrics. Exporter rules and the allow list are ignored |
+| `metricsConfig` | Both types, with the Kafka client metrics named as above. The allow list of `strimziMetricsReporter` applies; custom exporter rules are ignored |
 | `tracing` type `opentelemetry` | Expected to work, as it uses the same `OTEL_*` variables, but not part of this test |
 | `jvmOptions` | Ignored |
 
@@ -114,7 +124,8 @@ offsets are the same.
 
 - **Producer.** Java creates one Kafka producer per HTTP connection. Rust shares one between all connections, which
   saves memory and batches better. Records sent one after the other on one connection stay ordered in both. Set
-  `bridge.producer.mode=per-connection` for the Java design.
+  `bridge.producer.mode=per-connection` for the Java design. The metrics of Java's producers exist only while their
+  connection is open; those of the shared producer stay.
 - **Metric labels.** Java uses the raw path, so every consumer adds time series. Rust uses the route template, such
   as `/consumers/{groupid}/instances/{name}/records`.
 

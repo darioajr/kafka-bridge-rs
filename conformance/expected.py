@@ -21,5 +21,7 @@ ACCEPTED = {
     "stores.trust-p12-no-password.poll": "a PKCS12 trust store without its password stops the start; Java starts without any of its encrypted certificates and every Kafka request fails",
     "stores.trust-p12-no-password.commit": "a PKCS12 trust store without its password stops the start; Java starts without any of its encrypted certificates and every Kafka request fails",
     "stores.trust-p12-no-password.delete": "a PKCS12 trust store without its password stops the start; Java starts without any of its encrypted certificates and every Kafka request fails",
+    "metrics.jmx.kafka": "the Rust series are a subset of Java's: librdkafka has no consumer records per fetch request nor retries per topic, and Java also counts the separate connection of its group coordinator (node-id node-+1)",
+    "metrics.reporter.kafka": "the Rust series are a subset of Java's: librdkafka has no consumer records per fetch request nor retries per topic, and Java also counts the separate connection of its group coordinator (node-id node-+1)",
     "shutdown.exit": "0 after a clean stop; the JVM always exits with 143 on SIGTERM",
 }

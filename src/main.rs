@@ -7,6 +7,7 @@ mod http;
 mod jaas;
 mod json;
 mod kafka;
+mod kafka_metrics;
 mod kubernetes;
 mod logging;
 mod metrics;

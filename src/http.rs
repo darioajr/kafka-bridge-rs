@@ -351,7 +351,10 @@ pub struct App {
 
 impl App {
     pub fn new(config: Config) -> Result<Self, String> {
-        let metrics = if config.metrics { Some(Arc::new(Metrics::new().map_err(|e| e.to_string())?)) } else { None };
+        let metrics = match config.metrics {
+            Some(kafka) => Some(Arc::new(Metrics::new(kafka).map_err(|e| e.to_string())?)),
+            None => None,
+        };
         let producer = if config.producer_enabled && config.producer_mode == ProducerMode::Shared {
             Some(Arc::new(Producer::new(&config.kafka_producer, metrics.clone())?))
         } else {
@@ -361,7 +364,7 @@ impl App {
         crate::kafka::client_config(crate::kafka::Role::Consumer, &config.kafka_consumer)?;
         Ok(App {
             contract: Contract::load()?,
-            admin: Arc::new(Admin::new(&config.kafka_admin)?),
+            admin: Arc::new(Admin::new(&config.kafka_admin, metrics.as_deref())?),
             producer,
             consumers: Mutex::default(),
             in_flight: Arc::new(Semaphore::new(config.max_in_flight.min(Semaphore::MAX_PERMITS))),

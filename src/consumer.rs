@@ -74,6 +74,10 @@ impl ClientContext for Context {
         }
         self.0.refusal.observe(&error, reason);
     }
+
+    fn stats(&self, statistics: rdkafka::statistics::Statistics) {
+        self.0.refusal.statistics(statistics);
+    }
 }
 
 impl ConsumerContext for Context {
@@ -372,7 +376,6 @@ pub struct Consumer {
     auto_commit_interval: Duration,
     next_auto_commit: Instant,
     metadata_max_age: Duration,
-    metrics: Option<Arc<Metrics>>,
 }
 
 impl Consumer {
@@ -411,19 +414,19 @@ impl Consumer {
         }
         let auto_commit = get("enable.auto.commit").is_none_or(|v| v.eq_ignore_ascii_case("true"));
         let auto_commit_interval = kafka::millis(&props, "auto.commit.interval.ms", 5000).map_err(invalid)?;
+        let mut config = kafka::client_config(Role::Consumer, &props).map_err(invalid)?;
+        let measured = kafka::measure(Role::Consumer, &mut config, &props, metrics.as_deref()).map_err(invalid)?;
         let shared = Arc::new(Shared {
             slots: Mutex::default(),
             reset,
             auto_commit,
             timeout: kafka::millis(&props, "default.api.timeout.ms", 60_000).map_err(invalid)?,
             group: get("group.id").unwrap_or_default().to_owned(),
-            refusal: Refusal::default(),
+            refusal: Refusal::measured(measured),
             group_denied: AtomicBool::new(false),
         });
-        let client = kafka::client_config(Role::Consumer, &props)
-            .map_err(invalid)?
-            .create_with_context(Context(shared.clone()))
-            .map_err(|e: KafkaError| (422, e.to_string()))?;
+        let client =
+            config.create_with_context(Context(shared.clone())).map_err(|e: KafkaError| (422, e.to_string()))?;
         let client = Arc::new(client);
         crate::oauth::attach(&props, &client).map_err(invalid)?;
         Ok(Consumer {
@@ -438,7 +441,6 @@ impl Consumer {
             auto_commit_interval,
             next_auto_commit: Instant::now() + auto_commit_interval,
             metadata_max_age: kafka::millis(&props, "metadata.max.age.ms", 300_000).map_err(invalid)?,
-            metrics,
         })
     }
 
@@ -563,8 +565,8 @@ impl Consumer {
                         None => continue,
                     }
                     count += 1;
-                    if let Some(metrics) = &self.metrics {
-                        metrics.record_consumed(m.topic(), m.key_len() + m.payload_len());
+                    if let Some(metrics) = &self.shared.refusal.1 {
+                        metrics.consumed(m.topic(), m.key_len() + m.payload_len());
                     }
                     crate::telemetry::record_received(
                         m.topic(),

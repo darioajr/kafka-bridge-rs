@@ -1,16 +1,19 @@
 //! Translation of Java client settings and errors to and from librdkafka.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rdkafka::ClientConfig;
 use rdkafka::client::ClientContext;
 use rdkafka::consumer::ConsumerContext;
 use rdkafka::error::KafkaError;
+use rdkafka::statistics::Statistics;
 use rdkafka::types::RDKafkaErrorCode as Code;
 
 use crate::config::Props;
+use crate::kafka_metrics::ClientMetrics;
+use crate::metrics::Metrics;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -201,11 +204,46 @@ pub fn client_config(role: Role, props: &Props) -> Result<ClientConfig, String> 
         );
     }
     if c.get("client.id").is_none() {
-        static NEXT: AtomicU32 = AtomicU32::new(1);
-        let role = format!("{role:?}").to_ascii_lowercase();
-        c.set("client.id", format!("kafka-bridge-{role}-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+        // The defaults of the Java clients, numbered per kind of client.
+        static PRODUCERS: AtomicU32 = AtomicU32::new(1);
+        static CONSUMERS: AtomicU32 = AtomicU32::new(1);
+        static ADMINS: AtomicU32 = AtomicU32::new(1);
+        let id = match role {
+            Role::Producer => format!("producer-{}", PRODUCERS.fetch_add(1, Ordering::Relaxed)),
+            Role::Consumer => {
+                let group = props.get("group.id").map_or("", String::as_str);
+                format!("consumer-{group}-{}", CONSUMERS.fetch_add(1, Ordering::Relaxed))
+            }
+            Role::Admin => format!("adminclient-{}", ADMINS.fetch_add(1, Ordering::Relaxed)),
+        };
+        c.set("client.id", id);
     }
     Ok(c)
+}
+
+/// Starts measuring a client when the bridge reports metrics: librdkafka then sends its statistics regularly.
+pub fn measure(
+    role: Role,
+    c: &mut ClientConfig,
+    props: &Props,
+    metrics: Option<&Metrics>,
+) -> Result<Option<Arc<ClientMetrics>>, String> {
+    if metrics.is_none() {
+        return Ok(None);
+    }
+    c.set("statistics.interval.ms", "5000");
+    // Strimzi's reporter lists the metrics whose names match its allow list.
+    let reporter = if props.get("metric.reporters").is_some_and(|r| r.contains("ClientMetricsReporter")) {
+        let list = props.get("prometheus.metrics.reporter.allowlist").map_or(".*", String::as_str);
+        let patterns: Vec<&str> = list.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+        let pattern = format!("^(?:{})$", patterns.join("|"));
+        Some(fancy_regex::Regex::new(&pattern).map_err(|e| format!("prometheus.metrics.reporter.allowlist: {e}"))?)
+    } else {
+        None
+    };
+    let buffer = if role == Role::Producer { number(props, "buffer.memory", 33_554_432)? as f64 } else { 0.0 };
+    let id = c.get("client.id").unwrap_or_default().to_owned();
+    Ok(Some(crate::kafka_metrics::register(role, &id, reporter, buffer)))
 }
 
 fn ssl_stores(c: &mut ClientConfig, props: &Props) -> Result<(), String> {
@@ -311,10 +349,22 @@ pub fn java_error(code: Code) -> (&'static str, String) {
 
 /// Why the brokers refuse a client. The Java client throws these errors from the operation in progress; librdkafka
 /// reports them as events, keeps trying and lets operations run into their timeout.
+///
+/// It also takes the statistics of the client, for its metrics.
 #[derive(Default)]
-pub struct Refusal(Mutex<Option<(&'static str, String)>>);
+pub struct Refusal(Mutex<Option<(&'static str, String)>>, pub Option<Arc<ClientMetrics>>);
 
 impl Refusal {
+    pub fn measured(metrics: Option<Arc<ClientMetrics>>) -> Self {
+        Refusal(Mutex::default(), metrics)
+    }
+
+    pub fn statistics(&self, statistics: Statistics) {
+        if let Some(metrics) = &self.1 {
+            metrics.statistics(statistics);
+        }
+    }
+
     pub fn observe(&self, error: &KafkaError, reason: &str) {
         tracing::error!("Kafka client: {error}: {reason}");
         let found = match error.rdkafka_error_code() {
@@ -393,6 +443,10 @@ impl Refusal {
 impl ClientContext for Refusal {
     fn error(&self, error: KafkaError, reason: &str) {
         self.observe(&error, reason);
+    }
+
+    fn stats(&self, statistics: Statistics) {
+        self.statistics(statistics);
     }
 }
 

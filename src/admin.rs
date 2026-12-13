@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::config::Props;
 use crate::kafka::{self, Refusal, Role};
+use crate::metrics::Metrics;
 
 #[derive(Debug)]
 pub enum Error {
@@ -53,10 +54,11 @@ pub struct Admin {
 }
 
 impl Admin {
-    pub fn new(props: &Props) -> Result<Self, String> {
-        let client: BaseConsumer<Refusal> = kafka::client_config(Role::Admin, props)?
-            .create_with_context(Refusal::default())
-            .map_err(|e| e.to_string())?;
+    pub fn new(props: &Props, metrics: Option<&Metrics>) -> Result<Self, String> {
+        let mut config = kafka::client_config(Role::Admin, props)?;
+        let measured = kafka::measure(Role::Admin, &mut config, props, metrics)?;
+        let client: BaseConsumer<Refusal> =
+            config.create_with_context(Refusal::measured(measured)).map_err(|e| e.to_string())?;
         let client = Arc::new(client);
         crate::oauth::attach(props, &client)?;
         // Serves error events. Nothing is subscribed, so there are no records to lose.

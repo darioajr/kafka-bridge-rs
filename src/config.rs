@@ -49,7 +49,8 @@ pub struct Config {
     pub producer_mode: ProducerMode,
     /// Kafka operations in progress before requests are answered with 503.
     pub max_in_flight: usize,
-    pub metrics: bool,
+    /// How the metrics of the Kafka clients are named, when the bridge reports metrics.
+    pub metrics: Option<crate::kafka_metrics::Format>,
     pub tracing: bool,
     pub kafka_producer: Props,
     pub kafka_consumer: Props,
@@ -64,7 +65,24 @@ impl Config {
         Self::from_props(props)
     }
 
-    pub fn from_props(p: Props) -> Result<Self, String> {
+    pub fn from_props(mut p: Props) -> Result<Self, String> {
+        // As the Java bridge: Strimzi's reporter, with metrics of the clients that the bridge lists by default.
+        if p.get("bridge.metrics").is_some_and(|m| m == "strimziMetricsReporter")
+            && !p.contains_key("kafka.metric.reporters")
+        {
+            tracing::info!(target: "io.strimzi.kafka.bridge.config.BridgeConfig", "Using default metrics configuration");
+            for (k, v) in [
+                ("kafka.metric.reporters", "io.strimzi.kafka.metrics.prometheus.ClientMetricsReporter"),
+                ("kafka.prometheus.metrics.reporter.listener.enable", "false"),
+                (
+                    "kafka.prometheus.metrics.reporter.allowlist",
+                    "kafka_consumer_consumer_metrics.*, kafka_producer_kafka_metrics_count_count, \
+                     kafka_producer_producer_metrics.*",
+                ),
+            ] {
+                p.insert(k.to_owned(), v.to_owned());
+            }
+        }
         let mut resources = Resources::default();
         let get = |k: &str| p.get(k).map(String::as_str);
         let flag = |k: &str, default: bool| get(k).map_or(default, |v| v.trim().eq_ignore_ascii_case("true"));
@@ -94,8 +112,9 @@ impl Config {
             None
         };
         let metrics = match get("bridge.metrics") {
-            None => false,
-            Some("jmxPrometheusExporter" | "strimziMetricsReporter") => true,
+            None => None,
+            Some("jmxPrometheusExporter") => Some(crate::kafka_metrics::Format::Jmx),
+            Some("strimziMetricsReporter") => Some(crate::kafka_metrics::Format::Reporter),
             Some(other) => return Err(format!("bridge.metrics: '{other}' is not a valid metrics type")),
         };
         let producer_mode = match get("bridge.producer.mode").unwrap_or("shared") {
@@ -376,5 +395,24 @@ mod tests {
         {
             assert!(Config::from_props(props(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn strimzi_reporter_defaults() {
+        let props = |extra: &[(&str, &str)]| -> Props {
+            [("bridge.metrics", "strimziMetricsReporter"), ("kafka.bootstrap.servers", "k:9092")]
+                .iter()
+                .chain(extra)
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let c = Config::from_props(props(&[])).unwrap();
+        assert!(c.kafka_producer["metric.reporters"].ends_with("ClientMetricsReporter"));
+        assert!(
+            c.kafka_admin["prometheus.metrics.reporter.allowlist"].starts_with("kafka_consumer_consumer_metrics.*, ")
+        );
+        // A reporter of its own keeps the allow list of the reporter.
+        let c = Config::from_props(props(&[("kafka.metric.reporters", "x")])).unwrap();
+        assert!(!c.kafka_producer.contains_key("prometheus.metrics.reporter.allowlist"));
     }
 }

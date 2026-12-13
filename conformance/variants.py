@@ -449,6 +449,71 @@ class Variant(Runner):
         self.log_lines()
         requests("reloaded-again")
 
+    def v_metrics(self):
+        """Metrics of the Kafka clients, named by the JMX exporter rules or by Strimzi's metrics reporter. Java has
+        more of them; only those that the Rust bridge measures are compared, with their labels and types."""
+        jmx = "strimzi_bridge_kafka_"
+        families = [
+            "connection_count", "connection_creation_total", "connection_creation_rate", "connection_close_total",
+            "connection_close_rate", "request_total", "request_rate", "response_total", "response_rate",
+            "outgoing_byte_total", "outgoing_byte_rate", "incoming_byte_total", "incoming_byte_rate",
+            "network_io_total", "network_io_rate", "request_latency_avg", "request_latency_max",
+            "record_send_total", "record_send_rate", "record_error_total", "record_error_rate", "record_retry_total",
+            "record_retry_rate", "batch_size_avg", "batch_size_max", "records_per_request_avg",
+            "record_queue_time_avg", "record_queue_time_max", "produce_throttle_time_avg", "produce_throttle_time_max",
+            "buffer_total_bytes", "buffer_available_bytes", "metadata_age", "requests_in_flight", "byte_total",
+            "byte_rate", "records_consumed_total", "records_consumed_rate", "bytes_consumed_total",
+            "bytes_consumed_rate", "fetch_total", "fetch_rate", "fetch_throttle_time_avg", "fetch_throttle_time_max",
+            "records_lag", "records_lag_avg", "records_lag_max", "records_lead", "records_lead_avg",
+            "records_lead_min", "assigned_partitions", "rebalance_total", "last_rebalance_seconds_ago", "join_total",
+            "join_rate", "heartbeat_total", "heartbeat_rate", "commit_total", "commit_rate", "start_time_ms"]
+        # Values that the workload fixes.
+        exact = ("record_send_total", "records_consumed_total", "assigned_partitions", "records_lag", "records_lead")
+        series = re.compile(r"^(\w+)\{(.*)\} (\S+)$")
+
+        def kafka_series(text, reporter):
+            kinds, lines = {}, set()
+            for line in text.splitlines():
+                if line.startswith("# TYPE "):
+                    _, _, name, kind = line.split()
+                    kinds[name] = kind
+                    continue
+                m = series.match(line)
+                if not m:
+                    continue
+                name, labels, value = m.groups()
+                metric = name.split("_metrics_", 1)[-1] if reporter else name[len(jmx):].split("_", 1)[-1]
+                if not name.startswith("kafka_" if reporter else jmx) or metric not in families:
+                    continue
+                # Brokers are numbered by the cluster, clients by the bridge.
+                labels = re.sub(r"node-?-?\+?\d+|node_id=\"[^\"]*\"", "node", labels)
+                labels = re.sub(r"(producer|adminclient)-\d+", r"\1-N", labels)
+                lines.add(f"{name}{{{labels}}} {kinds.get(name)}" + (f" {value}" if metric in exact else ""))
+            return "\n".join(sorted(lines))
+
+        reporters = {"kafka.metric.reporters": "io.strimzi.kafka.metrics.prometheus.ClientMetricsReporter",
+                     "kafka.prometheus.metrics.reporter.allowlist": ".*"}
+        for mode, props in (("jmx", {"bridge.metrics": "jmxPrometheusExporter"}),
+                            ("reporter", {"bridge.metrics": "strimziMetricsReporter", **reporters}),
+                            ("reporter-unset", {"bridge.metrics": "strimziMetricsReporter"})):
+            self.start(props)
+            topic = f"metrics-{mode}-{self.run}"
+            self.cli("kafka-topics.sh", "--create", "--topic", topic, "--partitions", "2")
+            for i in range(5):
+                self.http(f"metrics.{mode}.send{i}", "POST", f"/topics/{topic}",
+                          {"records": [{"value": f"a{i}", "partition": 0}, {"value": f"b{i}", "partition": 1}]}, TEXT)
+            base = self.consumer(f"metrics.{mode}.create", f"ok-metrics-{mode}-{self.run}", "c1", "text",
+                                 **{"auto.offset.reset": "earliest"})
+            self.http(f"metrics.{mode}.subscribe", "POST", base + "/subscription", {"topics": [topic]}, V2)
+            self.drain(f"metrics.{mode}.poll", base, TEXT, 10)
+            self.http(f"metrics.{mode}.commit", "POST", base + "/offsets", None, V2)
+            # Statistics arrive every 5 seconds, and the consumer takes them while polling.
+            time.sleep(6)
+            self.raw("GET", f"{base}/records?timeout=500", headers={"Accept": TEXT})
+            _, data = self.raw("GET", "/metrics", mgmt=True)
+            self.record(f"metrics.{mode}.kafka", {"series": kafka_series(data.decode(), mode != "jmx")})
+            self.http(f"metrics.{mode}.delete", "DELETE", base)
+
     def v_acl(self):
         self.secure_setup()
         self.start(sasl("SCRAM-SHA-512"))

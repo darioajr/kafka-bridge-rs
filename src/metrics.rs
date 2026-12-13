@@ -2,6 +2,7 @@
 //!
 //! Paths are reported as route templates: the Java bridge uses the raw path, which creates one series per consumer.
 
+use crate::kafka_metrics::{self, Format};
 use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder,
 };
@@ -16,15 +17,12 @@ pub struct Metrics {
     response_bytes: IntCounterVec,
     pub rejected: IntCounter,
     pub consumers: IntGauge,
-    records_sent: IntCounterVec,
-    record_errors: IntCounterVec,
-    bytes_sent: IntCounterVec,
-    records_consumed: IntCounterVec,
-    bytes_consumed: IntCounterVec,
+    /// How the metrics of the Kafka clients are named.
+    kafka: Format,
 }
 
 impl Metrics {
-    pub fn new() -> Result<Self, prometheus::Error> {
+    pub fn new(kafka: Format) -> Result<Self, prometheus::Error> {
         let registry = Registry::new();
         let counter = |name: &str, help: &str, labels: &[&str]| {
             let c = IntCounterVec::new(Opts::new(name, help), labels)?;
@@ -37,7 +35,6 @@ impl Metrics {
             Ok::<_, prometheus::Error>(g)
         };
         let http = "strimzi_bridge_http_server";
-        let kafka = "strimzi_bridge_kafka";
         let active_requests = IntGaugeVec::new(
             Opts::new(format!("{http}_active_requests"), "Number of requests being processed"),
             &["method", "path"],
@@ -73,19 +70,7 @@ impl Metrics {
                 "Size of responses in bytes",
                 &["code", "method", "path"],
             )?,
-            records_sent: counter(&format!("{kafka}_producer_record_send_total"), "Records delivered", &["topic"])?,
-            record_errors: counter(&format!("{kafka}_producer_record_error_total"), "Records that failed", &["topic"])?,
-            bytes_sent: counter(&format!("{kafka}_producer_byte_total"), "Key and value bytes delivered", &["topic"])?,
-            records_consumed: counter(
-                &format!("{kafka}_consumer_records_consumed_total"),
-                "Records consumed",
-                &["topic"],
-            )?,
-            bytes_consumed: counter(
-                &format!("{kafka}_consumer_bytes_consumed_total"),
-                "Key and value bytes consumed",
-                &["topic"],
-            )?,
+            kafka,
             registry,
             active_requests,
             response_time,
@@ -101,25 +86,12 @@ impl Metrics {
         self.response_bytes.with_label_values(&[code.as_str(), method, path]).inc_by(written);
     }
 
-    pub fn record_sent(&self, topic: &str, bytes: usize, delivered: bool) {
-        if delivered {
-            self.records_sent.with_label_values(&[topic]).inc();
-            self.bytes_sent.with_label_values(&[topic]).inc_by(bytes as u64);
-        } else {
-            self.record_errors.with_label_values(&[topic]).inc();
-        }
-    }
-
-    pub fn record_consumed(&self, topic: &str, bytes: usize) {
-        self.records_consumed.with_label_values(&[topic]).inc();
-        self.bytes_consumed.with_label_values(&[topic]).inc_by(bytes as u64);
-    }
-
     pub fn scrape(&self) -> Vec<u8> {
         let mut out = Vec::new();
         if let Err(e) = TextEncoder::new().encode(&self.registry.gather(), &mut out) {
             tracing::error!("Cannot encode metrics: {e}");
         }
+        out.extend(kafka_metrics::render(self.kafka).bytes());
         // The process collector counts whole seconds only. This one has the name and precision of the Java bridge.
         #[cfg(target_os = "linux")]
         {

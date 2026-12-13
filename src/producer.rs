@@ -15,6 +15,7 @@ use crate::config::Props;
 use crate::kafka::{self, Refusal, Role};
 use crate::metrics::Metrics;
 use crate::records::Record;
+use rdkafka::statistics::Statistics;
 
 /// Partition and offset, or the error code and message reported for the record.
 pub type Outcome = Result<(i32, i64), (u16, String)>;
@@ -57,13 +58,16 @@ pub struct Delivery {
 }
 
 pub struct Context {
-    metrics: Option<Arc<Metrics>>,
     refusal: Refusal,
 }
 
 impl ClientContext for Context {
     fn error(&self, error: KafkaError, reason: &str) {
         self.refusal.observe(&error, reason);
+    }
+
+    fn stats(&self, statistics: Statistics) {
+        self.refusal.statistics(statistics);
     }
 }
 
@@ -83,11 +87,11 @@ impl ProducerContext for Context {
                 Err((500, message))
             }
         };
-        if let Some(metrics) = &self.metrics {
+        if let Some(metrics) = &self.refusal.1 {
             let m = match result {
                 Ok(m) | Err((_, m)) => m,
             };
-            metrics.record_sent(m.topic(), m.key_len() + m.payload_len(), outcome.is_ok());
+            metrics.sent(m.topic(), m.key_len() + m.payload_len(), outcome.is_ok());
         }
         delivery.batch.complete(delivery.index, outcome);
     }
@@ -104,9 +108,10 @@ pub struct Producer {
 
 impl Producer {
     pub fn new(props: &Props, metrics: Option<Arc<Metrics>>) -> Result<Self, String> {
-        let config = kafka::client_config(Role::Producer, props)?;
+        let mut config = kafka::client_config(Role::Producer, props)?;
+        let measured = kafka::measure(Role::Producer, &mut config, props, metrics.as_deref())?;
         let inner: ThreadedProducer<Context> =
-            config.create_with_context(Context { metrics, refusal: Refusal::default() }).map_err(|e| e.to_string())?;
+            config.create_with_context(Context { refusal: Refusal::measured(measured) }).map_err(|e| e.to_string())?;
         let inner = Arc::new(inner);
         crate::oauth::attach(props, &inner)?;
         Ok(Producer {
