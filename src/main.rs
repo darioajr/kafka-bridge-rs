@@ -5,6 +5,7 @@ mod config;
 mod consumer;
 mod http;
 mod jaas;
+mod jmx_exporter;
 mod json;
 mod kafka;
 mod kafka_metrics;

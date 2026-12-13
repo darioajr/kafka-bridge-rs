@@ -112,13 +112,14 @@ class Variant(Runner):
             value[methods] = ",".join(sorted(value[methods].split(",")))
         super().record(case, value)
 
-    def start(self, props, wait_ready=True, env=None, log4j=None):
-        """(Re)starts the bridge with the shared configuration plus `props`, `env` as BRIDGE_ENV and the Log4j 2
-        file `log4j`."""
+    def start(self, props, wait_ready=True, env=None, log4j=None, mounts=None):
+        """(Re)starts the bridge with the shared configuration plus `props`, `env` as BRIDGE_ENV, the Log4j 2
+        file `log4j` and `mounts` ("host-dir:container-dir ...")."""
         WORK.mkdir(parents=True, exist_ok=True)
         path = WORK / f"{self.name}.properties"
         path.write_text(BASE + "\n" + "\n".join(f"{k}={v}" for k, v in props.items()) + "\n")
-        environ = {**os.environ, **({"BRIDGE_ENV": env} if env else {}), **({"BRIDGE_LOG4J": str(log4j)} if log4j else {})}
+        environ = {**os.environ, **({"BRIDGE_ENV": env} if env else {}), **({"BRIDGE_LOG4J": str(log4j)} if log4j else {}),
+                   **({"BRIDGE_MOUNTS": mounts} if mounts else {})}
         p = subprocess.run([ROOT / "lab/stack.sh", "bridge", self.name, path], capture_output=True, text=True, env=environ)
         if wait_ready and p.returncode:
             raise RuntimeError(f"{self.name} did not start:\n{p.stderr}")
@@ -469,7 +470,7 @@ class Variant(Runner):
             "join_rate", "heartbeat_total", "heartbeat_rate", "commit_total", "commit_rate", "start_time_ms"]
         # Values that the workload fixes.
         exact = ("record_send_total", "records_consumed_total", "assigned_partitions", "records_lag", "records_lead")
-        series = re.compile(r"^(\w+)\{(.*)\} (\S+)$")
+        sample = re.compile(r"^(\w+)\{(.*)\} (\S+)$")
 
         def kafka_series(text, reporter):
             kinds, lines = {}, set()
@@ -478,7 +479,7 @@ class Variant(Runner):
                     _, _, name, kind = line.split()
                     kinds[name] = kind
                     continue
-                m = series.match(line)
+                m = sample.match(line)
                 if not m:
                     continue
                 name, labels, value = m.groups()
@@ -491,12 +492,91 @@ class Variant(Runner):
                 lines.add(f"{name}{{{labels}}} {kinds.get(name)}" + (f" {value}" if metric in exact else ""))
             return "\n".join(sorted(lines))
 
+        others = re.compile(r"^(# (HELP|TYPE) )?(jvm|process|jmx|system|executor|java|jdk|vertx|strimzi_bridge_)")
+        masks = ((r"node-?-?\+?\d+|node_id=\"[^\"]*\"", "node"), (r"(producer|adminclient)-\d+", r"\1-N"))
+        # Java-only series: consumer records per request, retries per topic, the coordinator's own connection.
+        java_only = re.compile(r"fetch_manager_metrics_records_per_request|topic_metrics_record_retry|\\\"node")
+
+        def custom_series(text, keep, values=()):
+            """The series of a custom configuration: names, labels and types, and the values of `values`."""
+            kinds, lines = {}, set()
+            for line in text.splitlines():
+                if line.startswith("# TYPE "):
+                    _, _, name, kind = line.split()
+                    kinds[name] = kind
+                    continue
+                if line.startswith("#") or others.match(line) or java_only.search(line):
+                    continue
+                name, _, value = line.rpartition(" ")
+                metric = name.split("{")[0]
+                if not keep(metric):
+                    continue
+                for pattern, replacement in masks:
+                    name = re.sub(pattern, replacement, name)
+                lines.add(f"{name} {kinds.get(metric)}" + (f" {value}" if metric in values else ""))
+            return "\n".join(sorted(lines))
+
+        stripped = {f[:-len("_total")] if f.endswith("_total") else f for f in families}
+        default_export = lambda m: m.startswith("kafka_") and (
+            m.split("_metrics_", 1)[-1] in stripped or m.endswith(("app_info_start_time_ms", "app_info_StartTimeMs")))
+        directory = WORK / f"metrics-config-{self.name}"
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "custom.yaml").write_text(r"""lowercaseOutputName: false
+lowercaseOutputLabelNames: true
+includeObjectNames: ["kafka.consumer:*"]
+excludeObjectNames: ["kafka.consumer:type=consumer-node-metrics,*"]
+rules:
+  - pattern: kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+)><>records-consumed-total
+    name: Bridge_Consumed
+    type: COUNTER
+    help: consumed by $1
+    labels: {Client: "$1", empty: ""}
+  - pattern: kafka.consumer<type=consumer-fetch-manager-metrics, client-id=(.+), topic=(.+), partition=(.+)><>records-lag-max
+    name: lag_ms
+    valueFactor: 1000
+    labels: {topic: "$2", partition: "$3"}
+  - pattern: "kafka.consumer<type=consumer-coordinator-metrics, client-id=(.+)><>assigned-partitions: (.+)"
+    name: assigned_x
+    value: "$2"
+    valueFactor: 10
+    type: UNTYPED
+  - pattern: kafka.consumer<type=consumer-coordinator-metrics, client-id=(.+)><>(commit|heartbeat)-total
+    name: dup
+    type: GAUGE
+  - pattern: kafka.consumer<type=consumer-coordinator-metrics, client-id=(.+)><>commit-rate
+    name: dup
+    type: COUNTER
+  - pattern: kafka.consumer<type=consumer-metrics, client-id=(.+)><>(request|response)-total
+  - pattern: kafka.consumer<type=consumer-metrics, client-id=(.+)><>connection-count
+    name: 9count-$1_info
+    type: GAUGE
+  - pattern: "kafka.consumer<type=app-info, id=(.+)><>StartTimeMs: \\d+"
+    name: start_long
+  - pattern: kafka.consumer<type=app-info, client-id=(.+)><>start-time-ms
+    name: ""
+""")
+        (directory / "default-export.yaml").write_text("lowercaseOutputName: false\n")
+        # The operator turns the resource's YAML into JSON.
+        (directory / "operator.json").write_text(json.dumps({"lowercaseOutputName": True, "rules": [
+            {"pattern": "kafka.(consumer|producer)<type=(.+), client-id=(.+)><>(records-consumed|record-send)-total",
+             "name": "json_$1_$4", "type": "COUNTER", "labels": {"client": "$3"}}]}))
+        (directory / "invalid.yaml").write_text("rules:\n  - name: x\n")
+        mounts = f"{directory}:/metrics"
+        jmx_config = lambda f: {"bridge.metrics": "jmxPrometheusExporter",
+                                "bridge.metrics.exporter.config.path": f"/metrics/{f}"}
+        for mode, file in (("invalid", "invalid.yaml"), ("missing", "missing.yaml")):
+            self.record(f"metrics.config-{mode}.ready", {"ready": self.start(jmx_config(file), wait_ready=False,
+                                                                             mounts=mounts)})
+
         reporters = {"kafka.metric.reporters": "io.strimzi.kafka.metrics.prometheus.ClientMetricsReporter",
                      "kafka.prometheus.metrics.reporter.allowlist": ".*"}
         for mode, props in (("jmx", {"bridge.metrics": "jmxPrometheusExporter"}),
                             ("reporter", {"bridge.metrics": "strimziMetricsReporter", **reporters}),
-                            ("reporter-unset", {"bridge.metrics": "strimziMetricsReporter"})):
-            self.start(props)
+                            ("reporter-unset", {"bridge.metrics": "strimziMetricsReporter"}),
+                            ("custom", jmx_config("custom.yaml")),
+                            ("default-export", jmx_config("default-export.yaml")),
+                            ("operator", jmx_config("operator.json"))):
+            self.start(props, mounts=mounts)
             topic = f"metrics-{mode}-{self.run}"
             self.cli("kafka-topics.sh", "--create", "--topic", topic, "--partitions", "2")
             for i in range(5):
@@ -511,7 +591,17 @@ class Variant(Runner):
             time.sleep(6)
             self.raw("GET", f"{base}/records?timeout=500", headers={"Accept": TEXT})
             _, data = self.raw("GET", "/metrics", mgmt=True)
-            self.record(f"metrics.{mode}.kafka", {"series": kafka_series(data.decode(), mode != "jmx")})
+            text = data.decode()
+            if mode == "custom":
+                series = custom_series(text, lambda m: True, ("Bridge_Consumed_total", "assigned_x", "lag_ms"))
+            elif mode == "default-export":
+                series = custom_series(text, default_export)
+            elif mode == "operator":
+                series = custom_series(text, lambda m: m.startswith("json_"), ("json_consumer_records_consumed_total",
+                                                                               "json_producer_record_send_total"))
+            else:
+                series = kafka_series(text, mode != "jmx")
+            self.record(f"metrics.{mode}.kafka", {"series": series})
             self.http(f"metrics.{mode}.delete", "DELETE", base)
 
     def v_acl(self):

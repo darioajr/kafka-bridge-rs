@@ -28,6 +28,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 uuid = { version = "1", features = ["v4"] }
+yaml-rust2 = "0.13.2"
 
 [profile.release]
 lto = "fat"

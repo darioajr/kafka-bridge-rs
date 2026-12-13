@@ -233,7 +233,9 @@ pub fn measure(
     }
     c.set("statistics.interval.ms", "5000");
     // Strimzi's reporter lists the metrics whose names match its allow list.
-    let reporter = if props.get("metric.reporters").is_some_and(|r| r.contains("ClientMetricsReporter")) {
+    // The class of the reporter's current releases, or the one that the operator names.
+    let classes = ["ClientMetricsReporter", "KafkaPrometheusMetricsReporter"];
+    let reporter = if props.get("metric.reporters").is_some_and(|r| classes.iter().any(|c| r.contains(c))) {
         let list = props.get("prometheus.metrics.reporter.allowlist").map_or(".*", String::as_str);
         let patterns: Vec<&str> = list.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
         let pattern = format!("^(?:{})$", patterns.join("|"));

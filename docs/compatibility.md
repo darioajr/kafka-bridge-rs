@@ -90,15 +90,26 @@ Other limits:
 - Metrics have the names of the Java bridge where the quantity is the same; response times are a histogram instead of
   a summary.
 - Kafka client metrics come from librdkafka's statistics (every 5 seconds) and from the bridge's own counts of records.
-  They have the names, labels and types of the Java client, through the rules of the JMX exporter
-  (`strimzi_bridge_kafka_*`, including the odd labels that its greedy rules produce, such as
-  `topic="t, partition=0"`) or of Strimzi's reporter (`kafka_*`, filtered by
-  `prometheus.metrics.reporter.allowlist`; with `strimziMetricsReporter` and no `kafka.metric.reporters`, the
-  defaults of the Java bridge apply). About 60 of the Java metrics have an equivalent: connections, requests, bytes,
-  latency, records sent, failed and consumed, batches, buffer, lag and lead, rebalances, joins, heartbeats and
-  commits. The others, such as I/O ratios, authentication counts, transaction times, fetch sizes and app-info
-  versions, do not exist. A consumer's statistics arrive while it is polled. The admin client has no JMX series, as in
-  Java, whose rules do not match its domain.
+  They are offered as the MBeans of the Java clients (`kafka.producer`, `kafka.consumer`, `kafka.admin.client`, with
+  their key properties and attribute names) to the rules of the Prometheus JMX exporter 1.7 that the Java bridge
+  embeds, or are named as by Strimzi's reporter (`kafka_*`, filtered by `prometheus.metrics.reporter.allowlist`; with
+  `strimziMetricsReporter` and no `kafka.metric.reporters`, the defaults of the Java bridge apply; the reporter class
+  that the operator names, `io.strimzi.kafka.metrics.KafkaPrometheusMetricsReporter`, also counts). About 60 of the
+  Java metrics have an equivalent: connections, requests, bytes, latency, records sent, failed and consumed, batches,
+  buffer, lag and lead, rebalances, joins, heartbeats, commits and start times. The others, such as I/O ratios,
+  authentication counts, transaction times, fetch sizes and app-info versions, do not exist. A consumer's statistics
+  arrive while it is polled.
+- `bridge.metrics.exporter.config.path` names the exporter configuration, in YAML or JSON, as for the Java bridge;
+  without it, the Java bridge's `jmx_metrics_config.yaml` applies (`strimzi_bridge_kafka_*`, including the odd labels
+  that its greedy rules produce, such as `topic="t, partition=0"`; the admin client matches none of its rules). The
+  exporter's settings apply: `rules` (`pattern`, matched against `domain<properties><>attribute: value`, `name`,
+  `labels`, `help`, `type`, `value`, `valueFactor`, `attrNameSnakeCase`, `cache`), the default format for rules
+  without a name, `lowercaseOutputName`, `lowercaseOutputLabelNames`, `inferCounterTypeFromName`,
+  `includeObjectNames`/`excludeObjectNames` (and their old names), `includeObjectNameAttributes` and
+  `excludeObjectNameAttributes`. `hostPort`, `jmxUrl` and `metricCustomizers` are ignored with a warning. A missing or
+  invalid file stops the start, as in Java. JVM MBeans do not exist, so rules for them match nothing, and the
+  exporter's own `jmx_*` metrics are not reported. Patterns use Rust's regular expressions with look-around and
+  back-references, which cover the usual Java syntax.
 
 ## Strimzi Cluster Operator
 
@@ -114,7 +125,7 @@ offsets are the same.
 | `http`, `http.cors`, `http.tls` | Yes, with the cipher suites and groups listed above |
 | `producer`, `consumer`, `adminClient`, `rack`, `template`, `resources`, probes | Yes, with the Kafka settings listed above |
 | `logging` | Levels per logger, with the Java logger names. Changes apply without a restart, within the `monitorInterval` the operator sets |
-| `metricsConfig` | Both types, with the Kafka client metrics named as above. The allow list of `strimziMetricsReporter` applies; custom exporter rules are ignored |
+| `metricsConfig` | Both types, with the Kafka client metrics named as above: the exporter configuration of `jmxPrometheusExporter` (the ConfigMap the operator turns into `metrics-config.json`) and the allow list of `strimziMetricsReporter` |
 | `tracing` type `opentelemetry` | Expected to work, as it uses the same `OTEL_*` variables, but not part of this test |
 | `jvmOptions` | Ignored |
 

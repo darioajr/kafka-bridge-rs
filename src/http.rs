@@ -25,7 +25,9 @@ use uuid::Uuid;
 use crate::admin::{self, Admin};
 use crate::config::{Config, ProducerMode, Props};
 use crate::consumer::{Consumer, Failure, Instance, Partition};
+use crate::jmx_exporter::Exporter;
 use crate::json;
+use crate::kafka_metrics::{Format as MetricsFormat, Naming};
 use crate::metrics::Metrics;
 use crate::producer::Producer;
 use crate::records::{self, Format, KAFKA_JSON};
@@ -352,7 +354,13 @@ pub struct App {
 impl App {
     pub fn new(config: Config) -> Result<Self, String> {
         let metrics = match config.metrics {
-            Some(kafka) => Some(Arc::new(Metrics::new(kafka).map_err(|e| e.to_string())?)),
+            Some(format) => {
+                let naming = match format {
+                    MetricsFormat::Jmx => Naming::Jmx(jmx_exporter(config.metrics_config.as_deref())?),
+                    MetricsFormat::Reporter => Naming::Reporter,
+                };
+                Some(Arc::new(Metrics::new(naming).map_err(|e| e.to_string())?))
+            }
             None => None,
         };
         let producer = if config.producer_enabled && config.producer_mode == ProducerMode::Shared {
@@ -1061,4 +1069,16 @@ fn schema_error(validation_error: String) -> Response {
 fn schema_errors(validation_errors: Vec<String>) -> Response {
     let message = "Validation error on: Schema validation error";
     kafka_json(StatusCode::BAD_REQUEST, &ErrorBody { error_code: 400, message, validation_errors })
+}
+
+/// The JMX exporter configuration, read as the Java bridge does when it starts.
+fn jmx_exporter(path: Option<&str>) -> Result<Exporter, String> {
+    let Some(path) = path else {
+        tracing::info!("Using default JMX metrics configuration");
+        return Ok(Exporter::java_default());
+    };
+    tracing::info!("Loading custom JMX metrics configuration file from {path}");
+    let source =
+        std::fs::read_to_string(path).map_err(|_| "Custom JMX metrics configuration file not found".to_owned())?;
+    Exporter::parse(&source)
 }

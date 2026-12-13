@@ -14,6 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use fancy_regex::Regex;
 use rdkafka::statistics::Statistics;
 
+use crate::jmx_exporter::{Bean, Exporter};
+
 pub use crate::kafka::Role;
 
 /// How rates are averaged: the Java client keeps two samples of 30 seconds.
@@ -549,98 +551,8 @@ fn jmx_value(v: &str) -> String {
     out
 }
 
-struct Rule {
-    pattern: Regex,
-    name: &'static str,
-    counter: bool,
-    labels: &'static [(&'static str, &'static str)],
-}
-
-/// The Kafka rules of the Java bridge's `jmx_metrics_config.yaml`, in its order.
-static RULES: LazyLock<Vec<Rule>> = LazyLock::new(|| {
-    let rule = |pattern: &str, name, counter, labels| Rule {
-        // As the JMX exporter compiles them.
-        pattern: Regex::new(&format!("^.*(?:{pattern})$")).expect("valid rule"),
-        name,
-        counter,
-        labels,
-    };
-    const TOPIC: &[(&str, &str)] = &[("type", "$1"), ("clientId", "$2"), ("topic", "$3")];
-    const CLIENT: &[(&str, &str)] = &[("type", "$2"), ("clientId", "$3")];
-    vec![
-        rule(
-            r"kafka.producer<type=(.+), client-id=(.+), topic=(.+)><>([a-z-]+)-total",
-            "strimzi_bridge_kafka_producer_$4_total",
-            true,
-            TOPIC,
-        ),
-        rule(
-            r"kafka.producer<type=(.+), client-id=(.+), topic=(.+)><>([a-z-]+)",
-            "strimzi_bridge_kafka_producer_$4",
-            false,
-            TOPIC,
-        ),
-        rule(
-            r"kafka.consumer<type=(.+), client-id=(.+), topic=(.+)><>([a-z-]+)-total",
-            "strimzi_bridge_kafka_consumer_$4_total",
-            true,
-            TOPIC,
-        ),
-        rule(
-            r"kafka.consumer<type=(.+), client-id=(.+), topic=(.+)><>([a-z-]+)",
-            "strimzi_bridge_kafka_consumer_$4",
-            false,
-            TOPIC,
-        ),
-        rule(
-            r"kafka.(\w+)<type=(.+), client-id=(.+)><>([a-z-]+-total-[a-z-]+)",
-            "strimzi_bridge_kafka_$1_$4",
-            false,
-            CLIENT,
-        ),
-        rule(
-            r"kafka.(\w+)<type=(.+), client-id=(.+)><>([a-z-]+)-total",
-            "strimzi_bridge_kafka_$1_$4_total",
-            true,
-            CLIENT,
-        ),
-        rule(r"kafka.(\w+)<type=(.+), client-id=(.+)><>([a-z-]+)", "strimzi_bridge_kafka_$1_$4", false, CLIENT),
-    ]
-});
-
-/// A metric name as the JMX exporter cleans it: lower case, other characters as `_`, no repeated `_`.
-fn jmx_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for c in name.to_lowercase().chars() {
-        let c = if c.is_ascii_alphanumeric() || c == ':' || c == '_' { c } else { '_' };
-        if !(c == '_' && out.ends_with('_')) {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn substitute(template: &str, captures: &fancy_regex::Captures<'_>) -> String {
-    let mut out = String::new();
-    let mut chars = template.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '$' && chars.peek().is_some_and(char::is_ascii_digit) {
-            let mut n = String::new();
-            while let Some(d) = chars.peek().filter(|d| d.is_ascii_digit()) {
-                n.push(*d);
-                chars.next();
-            }
-            out.push_str(captures.get(n.parse().unwrap_or(0)).map_or("", |m| m.as_str()));
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// One series of the text format.
 struct Series {
-    counter: bool,
     help: String,
     lines: Vec<String>,
 }
@@ -651,72 +563,83 @@ fn labels(pairs: &mut [(String, String)]) -> String {
     format!("{{{}}}", inner.join(","))
 }
 
+/// How the metrics of the Kafka clients are named.
+pub enum Naming {
+    /// As the JMX exporter of the Java bridge, with its configuration.
+    Jmx(Exporter),
+    /// As Strimzi's metrics reporter.
+    Reporter,
+}
+
+/// A value as the MBean attribute of the Java client has it: the start time is a long.
+fn bean_text(name: &str, value: f64) -> String {
+    if name == "start-time-ms" { format!("{}", value as i64) } else { java_double(value) }
+}
+
 /// The Kafka metrics of all clients, in the text format.
-pub fn render(format: Format) -> String {
+pub fn render(naming: &Naming) -> String {
     let clients: Vec<Arc<ClientMetrics>> = {
         let mut list = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
         list.retain(|c| c.strong_count() > 0);
         list.iter().filter_map(Weak::upgrade).collect()
     };
+    if let Naming::Jmx(exporter) = naming {
+        let mut beans = Vec::new();
+        for client in &clients {
+            let domain = format!("kafka.{}", domain(client.role));
+            let id = jmx_value(&client.client_id);
+            for s in client.current() {
+                let properties = [("type", s.group.clone()), ("client-id", id.clone())]
+                    .into_iter()
+                    .chain(s.tags.iter().map(|(k, v)| (*k, jmx_value(v))))
+                    .map(|(k, v)| (k.to_owned(), v))
+                    .collect();
+                beans.push(Bean {
+                    domain: domain.clone(),
+                    properties,
+                    attribute: s.name.to_owned(),
+                    value: s.value,
+                    text: bean_text(s.name, s.value),
+                    description: description(s.name).to_owned(),
+                });
+            }
+            // The MBean of the client's AppInfoParser.
+            beans.push(Bean {
+                domain: domain.clone(),
+                properties: vec![("type".into(), "app-info".into()), ("id".into(), id.clone())],
+                attribute: "StartTimeMs".into(),
+                value: client.started_ms,
+                text: bean_text("start-time-ms", client.started_ms),
+                description: "Attribute exposed for management".into(),
+            });
+        }
+        return exporter.render(&beans);
+    }
     let mut families: BTreeMap<String, Series> = BTreeMap::new();
-    for client in clients.iter().filter(|c| format == Format::Jmx || c.reporter.is_some()) {
+    for client in clients.iter() {
+        let Some(allow) = &client.reporter else { continue };
         for s in client.current() {
             let tags = std::iter::once(("client-id", client.client_id.clone())).chain(s.tags.iter().cloned());
-            match format {
-                Format::Jmx => {
-                    let properties: Vec<String> = std::iter::once(("type", s.group.clone()))
-                        .chain(tags)
-                        .map(|(k, v)| format!("{k}={}", jmx_value(&v)))
-                        .collect();
-                    let bean = format!("kafka.{}<{}><>{}", domain(client.role), properties.join(", "), s.name);
-                    let Some((rule, captures)) =
-                        RULES.iter().find_map(|r| r.pattern.captures(&bean).ok().flatten().map(|c| (r, c)))
-                    else {
-                        continue;
-                    };
-                    let name = jmx_name(&substitute(rule.name, &captures));
-                    let mut pairs: Vec<(String, String)> =
-                        rule.labels.iter().map(|(k, v)| ((*k).to_owned(), substitute(v, &captures))).collect();
-                    let line = format!("{name}{} {}", labels(&mut pairs), java_double(s.value));
-                    let family = families.entry(name).or_insert_with(|| Series {
-                        counter: rule.counter,
-                        help: format!(
-                            "{} kafka.{}:name=null,type={},attribute={}",
-                            description(s.name),
-                            domain(client.role),
-                            s.group,
-                            s.name
-                        ),
-                        lines: Vec::new(),
-                    });
-                    family.lines.push(line);
-                }
-                Format::Reporter => {
-                    let name = format!(
-                        "kafka_{}_{}_{}",
-                        domain(client.role).replace('.', "_"),
-                        s.group.replace('-', "_"),
-                        s.name.replace('-', "_")
-                    );
-                    if !client.reporter.as_ref().is_some_and(|r| r.is_match(&name).unwrap_or(false)) {
-                        continue;
-                    }
-                    let mut pairs: Vec<(String, String)> = tags.map(|(k, v)| (k.replace('-', "_"), v)).collect();
-                    let line = format!("{name}{} {}", labels(&mut pairs), java_double(s.value));
-                    let family = families.entry(name.clone()).or_insert_with(|| Series {
-                        counter: false,
-                        help: format!("Use {name} in allowlist"),
-                        lines: Vec::new(),
-                    });
-                    family.lines.push(line);
-                }
+            let name = format!(
+                "kafka_{}_{}_{}",
+                domain(client.role).replace('.', "_"),
+                s.group.replace('-', "_"),
+                s.name.replace('-', "_")
+            );
+            if !allow.is_match(&name).unwrap_or(false) {
+                continue;
             }
+            let mut pairs: Vec<(String, String)> = tags.map(|(k, v)| (k.replace('-', "_"), v)).collect();
+            let line = format!("{name}{} {}", labels(&mut pairs), java_double(s.value));
+            let family = families
+                .entry(name.clone())
+                .or_insert_with(|| Series { help: format!("Use {name} in allowlist"), lines: Vec::new() });
+            family.lines.push(line);
         }
     }
     let mut out = String::new();
     for (name, family) in families {
-        let kind = if family.counter { "counter" } else { "gauge" };
-        let _ = writeln!(out, "# HELP {name} {}\n# TYPE {name} {kind}", family.help);
+        let _ = writeln!(out, "# HELP {name} {}\n# TYPE {name} gauge", family.help);
         for line in family.lines {
             out.push_str(&line);
             out.push('\n');
@@ -774,7 +697,7 @@ mod tests {
             stats.cgrp = Some(ConsumerGroup { assignment_size: 1, ..ConsumerGroup::default() });
             consumer.statistics(stats);
         }
-        let jmx = render(Format::Jmx);
+        let jmx = render(&Naming::Jmx(Exporter::java_default()));
         // Greedy rules put the partition into the topic label and the node into the client one, as in Java.
         assert!(jmx.contains(
             "strimzi_bridge_kafka_consumer_records_lag{clientId=\"c1\",topic=\"probe, partition=0\",type=\"consumer-fetch-manager-metrics\"} 3.0"
@@ -787,7 +710,7 @@ mod tests {
             "strimzi_bridge_kafka_consumer_records_consumed_total{clientId=\"c1\",topic=\"probe\",type=\"consumer-fetch-manager-metrics\"} 1.0"
         ));
         assert!(jmx.contains("strimzi_bridge_kafka_consumer_assigned_partitions{clientId=\"c1\",type=\"consumer-coordinator-metrics\"} 1.0"));
-        let reporter = render(Format::Reporter);
+        let reporter = render(&Naming::Reporter);
         assert!(reporter.contains(
             "kafka_consumer_consumer_fetch_manager_metrics_records_lag{client_id=\"c1\",partition=\"0\",topic=\"probe\"} 3.0"
         ));
@@ -802,8 +725,8 @@ mod tests {
         let admin = register(Role::Admin, "adminclient-1", None, 0.0);
         let stats = consumer.state().stats.clone().unwrap();
         admin.statistics(stats);
-        assert!(!render(Format::Jmx).contains("adminclient-1"));
+        assert!(!render(&Naming::Jmx(Exporter::java_default())).contains("adminclient-1"));
         drop((consumer, admin));
-        assert_eq!(render(Format::Jmx), "");
+        assert_eq!(render(&Naming::Jmx(Exporter::java_default())), "");
     }
 }

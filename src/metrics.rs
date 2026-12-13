@@ -2,7 +2,7 @@
 //!
 //! Paths are reported as route templates: the Java bridge uses the raw path, which creates one series per consumer.
 
-use crate::kafka_metrics::{self, Format};
+use crate::kafka_metrics::{self, Naming};
 use prometheus::{
     Encoder, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry, TextEncoder,
 };
@@ -18,11 +18,11 @@ pub struct Metrics {
     pub rejected: IntCounter,
     pub consumers: IntGauge,
     /// How the metrics of the Kafka clients are named.
-    kafka: Format,
+    kafka: Naming,
 }
 
 impl Metrics {
-    pub fn new(kafka: Format) -> Result<Self, prometheus::Error> {
+    pub fn new(kafka: Naming) -> Result<Self, prometheus::Error> {
         let registry = Registry::new();
         let counter = |name: &str, help: &str, labels: &[&str]| {
             let c = IntCounterVec::new(Opts::new(name, help), labels)?;
@@ -91,7 +91,7 @@ impl Metrics {
         if let Err(e) = TextEncoder::new().encode(&self.registry.gather(), &mut out) {
             tracing::error!("Cannot encode metrics: {e}");
         }
-        out.extend(kafka_metrics::render(self.kafka).bytes());
+        out.extend(kafka_metrics::render(&self.kafka).bytes());
         // The process collector counts whole seconds only. This one has the name and precision of the Java bridge.
         #[cfg(target_os = "linux")]
         {

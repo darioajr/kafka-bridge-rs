@@ -51,6 +51,8 @@ pub struct Config {
     pub max_in_flight: usize,
     /// How the metrics of the Kafka clients are named, when the bridge reports metrics.
     pub metrics: Option<crate::kafka_metrics::Format>,
+    /// The JMX exporter configuration for `jmxPrometheusExporter`; the Java bridge's own without it.
+    pub metrics_config: Option<String>,
     pub tracing: bool,
     pub kafka_producer: Props,
     pub kafka_consumer: Props,
@@ -139,6 +141,7 @@ impl Config {
             producer_mode,
             max_in_flight: usize::try_from(pool.saturating_add(queue)).unwrap_or(0).max(1),
             metrics,
+            metrics_config: get("bridge.metrics.exporter.config.path").map(str::to_owned),
             tracing: match get("bridge.tracing") {
                 Some("opentelemetry") => true,
                 Some(other) => {
