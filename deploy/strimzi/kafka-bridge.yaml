@@ -16,7 +16,7 @@ kind: KafkaBridge
 metadata:
   name: kafka-bridge-rs
 spec:
-  image: quay.io/darioajr/kafka-bridge-rs:0.1.0
+  image: quay.io/darioajr/kafka-bridge-rs:0.2.0
   # Consumers live in the memory of one pod.
   replicas: 1
   bootstrapServers: my-cluster-kafka-bootstrap:9093
