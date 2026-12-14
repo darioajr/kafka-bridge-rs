@@ -3,6 +3,10 @@
 //! settings. librdkafka gets its tickets by running `kinit` with the key table into the credentials cache of the
 //! process, and again every `sasl.kerberos.min.time.before.relogin` milliseconds; Java keeps them in memory.
 
+use std::collections::BTreeSet;
+use std::process::Command;
+use std::sync::{Mutex, PoisonError};
+
 use rdkafka::ClientConfig;
 
 use crate::config::Props;
@@ -25,8 +29,10 @@ pub fn configure(c: &mut ClientConfig, props: &Props) -> Result<(), String> {
         let kinit = props.get("sasl.kerberos.kinit.cmd").map_or("kinit", |k| k.trim());
         // Without keyTab, the default key table of krb5.conf.
         let keytab = jaas.get("keyTab").map(|path| format!(" -t {}", quote(path))).unwrap_or_default();
-        c.set("sasl.kerberos.principal", principal)
-            .set("sasl.kerberos.kinit.cmd", format!("{} -k{keytab} {}", quote(kinit), quote(principal)));
+        let command = format!("{} -k{keytab} {}", quote(kinit), quote(principal));
+        #[cfg(not(test))]
+        login(&command)?;
+        c.set("sasl.kerberos.principal", principal).set("sasl.kerberos.kinit.cmd", command);
         if let Some(ms) = props.get("sasl.kerberos.min.time.before.relogin") {
             c.set("sasl.kerberos.min.time.before.relogin", ms.trim());
         }
@@ -39,6 +45,24 @@ pub fn configure(c: &mut ClientConfig, props: &Props) -> Result<(), String> {
                     (Unable to obtain password from user)"
             .into());
     }
+    Ok(())
+}
+
+/// Runs a login command when the first client that uses it starts. librdkafka runs it again in the background, and
+/// only logs its failure; checked here, a login that cannot work stops the start, as an OAuth login does.
+#[cfg_attr(test, allow(dead_code))]
+fn login(command: &str) -> Result<(), String> {
+    static DONE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut done = DONE.lock().unwrap_or_else(PoisonError::into_inner);
+    if done.contains(command) {
+        return Ok(());
+    }
+    let out = Command::new("/bin/sh").arg("-c").arg(command).output().map_err(|e| format!("kinit: {e}"))?;
+    if !out.status.success() {
+        let error = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("Kerberos login failed: {}", error.trim()));
+    }
+    done.insert(command.to_owned());
     Ok(())
 }
 

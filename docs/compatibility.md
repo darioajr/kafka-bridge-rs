@@ -8,7 +8,7 @@ configuration file as the Rust bridge. Each bridge has its own network and broke
 | Suite | Checks | Identical | Accepted | Unexplained |
 |---|---:|---:|---:|---:|
 | `conformance/run.py` | 403 | 397 | 6 | 0 |
-| `conformance/variants.py` | 306 | 291 | 15 | 0 |
+| `conformance/variants.py` | 450 | 433 | 17 | 0 |
 
 A check compares status code, content type and body byte for byte. Only UUIDs, the current time and the order of
 lists that Java returns in hash order are normalized. Side effects (records with partition, offset, headers and
@@ -42,7 +42,8 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
   OpenTelemetry tracing, read back from Jaeger: the spans of each request (with and without an incoming
   `traceparent`), of each record sent and of each record received, with their names, kinds, parents, links to the
   producing span, status and attributes, for records sent with and without keys, to an unknown topic, and requests
-  that fail validation.
+  that fail validation; and the `traceparent` header of each record, whose flags mark the trace IDs that the bridge
+  generates as random (W3C Trace Context level 2), as the Java SDK does.
 
 ## Accepted differences
 
@@ -103,7 +104,8 @@ Other limits:
   `sun.security.krb5.debug` become `KRB5_CONFIG` and `KRB5_TRACE`; without them `/etc/krb5.conf` applies, as for the
   JDK. MIT Kerberos reads settings of krb5.conf that the JDK ignores: with `dns_canonicalize_hostname = false`, its
   `qualify_shortname` adds the search domain of `/etc/resolv.conf` to a broker's host name without dots, unless it is
-  set to `""`.
+  set to `""`. A key table login that fails when the first client starts (wrong key, unknown principal, no KDC) stops
+  the start, as an OAuth login does; Java keeps running without listening and never gets ready.
 - From a key store with several private keys, the first is used. Java picks one that suits the server.
 - Logging takes only levels from the Log4j 2 file: appenders, patterns and filters are ignored, and lines have the
   format of this bridge. Parts of the bridge log on the logger of their Java counterpart, such as
@@ -137,10 +139,13 @@ Other limits:
 
 ## Strimzi Cluster Operator
 
-`lab/operator.sh` checks release 1.3.1 of the operator with three resources: plain Kafka, TLS with SCRAM-SHA-512, and
-client certificates with HTTPS, rack awareness, a read-only file system and an arbitrary user ID. Each starts with the
-default Java image (1.2.1) and is then switched to this one through `spec.image`. Answers, records and committed
-offsets are the same.
+`lab/operator.sh` checks release 1.3.1 of the operator with six resources: plain Kafka; TLS with SCRAM-SHA-512 and
+`strimziMetricsReporter`; client certificates with HTTPS, rack awareness, a read-only file system and an arbitrary
+user ID; SCRAM-SHA-256 with `jmxPrometheusExporter` and the exporter rules of the Java bridge in a ConfigMap; PLAIN
+with `tracing` type `opentelemetry` and Jaeger; and `authentication` type `custom` with PLAIN. Each starts with the
+default Java image (1.2.1) and is then switched to this one through `spec.image`. Answers, records, their trace
+headers and committed offsets are the same; the consumer metrics of the exporter rules are a subset of Java's (see
+above); the spans have the same names; and a change of `logging` in the resource applies without a restart.
 
 | Resource field | Support |
 |---|---|
@@ -150,10 +155,8 @@ offsets are the same.
 | `producer`, `consumer`, `adminClient`, `rack`, `template`, `resources`, probes | Yes, with the Kafka settings listed above |
 | `logging` | Levels per logger, with the Java logger names. Changes apply without a restart, within the `monitorInterval` the operator sets |
 | `metricsConfig` | Both types, with the Kafka client metrics named as above: the exporter configuration of `jmxPrometheusExporter` (the ConfigMap the operator turns into `metrics-config.json`) and the allow list of `strimziMetricsReporter` |
-| `tracing` type `opentelemetry` | Expected to work, as it uses the same `OTEL_*` variables, but not part of this test |
+| `tracing` type `opentelemetry` | Yes, with the `OTEL_*` variables of `template.bridgeContainer.env` |
 | `jvmOptions` | Ignored |
-
-`scram-sha-256` and `plain` use the same code as the tested types, but were not run under the operator.
 
 ## Deliberate design differences
 

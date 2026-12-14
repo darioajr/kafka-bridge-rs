@@ -545,8 +545,8 @@ class Variant(Runner):
                {"name": name, "format": "text", "auto.offset.reset": "earliest"}, V2)
         traced("tracing.subscribe", "POST", base + "/subscription", {"topics": [topic]}, V2)
         got = []
-        for i in range(20):
-            case = f"tracing.poll{i}"
+        for _ in range(20):
+            case = f"tracing.poll{len([c for c in traces if c.startswith('tracing.poll')])}"
             r, data = self.raw("GET", f"{base}/records?timeout=1000", headers={"Accept": TEXT, "traceparent":
                                f"00-{(trace := uuid.uuid4().hex)}-{uuid.uuid4().hex[:16]}-01"})
             batch = json.loads(data) if r.status == 200 else []
@@ -561,6 +561,12 @@ class Variant(Runner):
         # A request without a trace starts one; the response does not name it.
         r, _ = self.raw("POST", f"/topics/{topic}", {"records": [{"value": "root"}]}, TEXT)
         self.record("tracing.no-parent", {"status": r.status, "traceparent": r.getheader("traceparent")})
+        # The trace context that each record carries, without its IDs: version and flags.
+        out = self.cli("kafka-console-consumer.sh", "--topic", topic, "--from-beginning", "--timeout-ms", "8000",
+                       "--property", "print.headers=true")
+        contexts = sorted(re.sub(r"-[0-9a-f]{32}-[0-9a-f]{16}-", "-<trace>-<span>-", line)
+                          for line in out.splitlines() if "traceparent" in line)
+        self.record("tracing.record-headers", {"records": contexts})
         time.sleep(3)
         for _ in range(20):
             roots = jaeger_root_traces(service, "send")
@@ -865,14 +871,13 @@ rules:
         for case, (props, env) in failures.items():
             ready = self.start(props, wait_ready=False, env=env, mounts=KERBEROS_FILES)
             self.record(f"kerberos.{case}.ready", {"ready": ready})
-            running = subprocess.run(["podman", "inspect", "-f", "{{.State.Running}}", f"kbrs-bridge-{self.name}"],
-                                     capture_output=True, text=True).stdout.strip() == "true"
-            if not running:
-                self.record(f"kerberos.{case}.requests", {"status": "not running"})
-                continue
-            self.http(f"kerberos.{case}.produce", "POST", f"/topics/{self.topic('acl')}", {"records": [{"value": "a"}]}, TEXT)
-            self.fresh()
-            self.http(f"kerberos.{case}.list", "GET", "/topics")
+            for name, args in (("produce", ("POST", f"/topics/{self.topic('acl')}", {"records": [{"value": "a"}]}, TEXT)),
+                               ("list", ("GET", "/topics"))):
+                self.fresh()
+                try:
+                    self.http(f"kerberos.{case}.{name}", *args)
+                except OSError:  # the bridge stopped, or never listened
+                    self.record(f"kerberos.{case}.{name}", {"status": "no connection"})
 
     def v_exit(self):
         """Exit codes: after other signals that stop the JVM, and when the bridge cannot start."""

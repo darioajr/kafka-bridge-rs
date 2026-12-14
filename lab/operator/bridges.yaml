@@ -1,4 +1,4 @@
-# Three ways to configure a bridge. They start with the Java image of the operator; lab/operator.sh replaces it.
+# Six ways to configure a bridge. They start with the Java image of the operator; lab/operator.sh replaces it.
 apiVersion: kafka.strimzi.io/v1
 kind: KafkaBridge
 metadata:
@@ -70,3 +70,70 @@ spec:
         readOnlyRootFilesystem: true
         allowPrivilegeEscalation: false
         capabilities: {drop: [ALL]}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaBridge
+metadata:
+  name: scram256
+spec:
+  replicas: 1
+  bootstrapServers: my-cluster-kafka-bootstrap:9095
+  tls:
+    trustedCertificates:
+      - {secretName: my-cluster-cluster-ca-cert, certificate: ca.crt}
+  authentication:
+    type: scram-sha-256
+    username: scram256
+    passwordSecret: {secretName: scram256-password, password: password}
+  http:
+    port: 8080
+  # The exporter rules of the Java bridge, in the ConfigMap that lab/operator.sh creates.
+  metricsConfig:
+    type: jmxPrometheusExporter
+    valueFrom:
+      configMapKeyRef: {name: bridge-metrics, key: metrics-config.yml}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaBridge
+metadata:
+  name: plainauth
+spec:
+  replicas: 1
+  bootstrapServers: my-cluster-kafka-bootstrap:9095
+  tls:
+    trustedCertificates:
+      - {secretName: my-cluster-cluster-ca-cert, certificate: ca.crt}
+  authentication:
+    type: plain
+    username: plain
+    passwordSecret: {secretName: plain-password, password: password}
+  http:
+    port: 8080
+  tracing:
+    type: opentelemetry
+  template:
+    bridgeContainer:
+      env:
+        - {name: OTEL_SERVICE_NAME, value: plainauth-bridge}
+        - {name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://jaeger:4317"}
+        - {name: OTEL_BSP_SCHEDULE_DELAY, value: "200"}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaBridge
+metadata:
+  name: custom
+spec:
+  replicas: 1
+  bootstrapServers: my-cluster-kafka-bootstrap:9095
+  tls:
+    trustedCertificates:
+      - {secretName: my-cluster-cluster-ca-cert, certificate: ca.crt}
+  authentication:
+    type: custom
+    sasl: true
+    config:
+      sasl.mechanism: PLAIN
+      sasl.jaas.config: >-
+        org.apache.kafka.common.security.plain.PlainLoginModule required username="custom" password="custom-secret";
+  http:
+    port: 8080

@@ -18,6 +18,20 @@ spec:
       - {name: plain, port: 9092, type: internal, tls: false}
       - {name: scram, port: 9093, type: internal, tls: true, authentication: {type: scram-sha-512}}
       - {name: mutual, port: 9094, type: internal, tls: true, authentication: {type: tls}}
+      # SCRAM-SHA-256 and PLAIN, which Strimzi's own listener types do not offer.
+      - name: custom
+        port: 9095
+        type: internal
+        tls: true
+        authentication:
+          type: custom
+          sasl: true
+          listenerConfig:
+            sasl.enabled.mechanisms: SCRAM-SHA-256,PLAIN
+            scram-sha-256.sasl.jaas.config: org.apache.kafka.common.security.scram.ScramLoginModule required;
+            plain.sasl.jaas.config: >-
+              org.apache.kafka.common.security.plain.PlainLoginModule required
+              user_plain="plain-secret" user_custom="custom-secret";
     config:
       offsets.topic.replication.factor: 1
       transaction.state.log.replication.factor: 1
@@ -43,3 +57,56 @@ metadata:
   labels: {strimzi.io/cluster: my-cluster}
 spec:
   authentication: {type: tls}
+---
+# Its SCRAM-SHA-512 credentials come from the User Operator, its SCRAM-SHA-256 ones from lab/operator.sh.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: scram256-password
+stringData: {password: scram256-secret}
+---
+apiVersion: kafka.strimzi.io/v1
+kind: KafkaUser
+metadata:
+  name: scram256
+  labels: {strimzi.io/cluster: my-cluster}
+spec:
+  authentication:
+    type: scram-sha-512
+    password:
+      valueFrom:
+        secretKeyRef: {name: scram256-password, key: password}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: plain-password
+stringData: {password: plain-secret}
+---
+# Receives the spans of the plainauth bridge.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: jaeger}
+  template:
+    metadata:
+      labels: {app: jaeger}
+    spec:
+      containers:
+        - name: jaeger
+          image: docker.io/jaegertracing/jaeger:latest
+          imagePullPolicy: IfNotPresent
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+spec:
+  selector: {app: jaeger}
+  ports:
+    - {name: otlp, port: 4317}
+    - {name: api, port: 16686}

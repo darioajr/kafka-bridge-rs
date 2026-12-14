@@ -45,14 +45,23 @@ impl Extractor for Headers<'_> {
     }
 }
 
-/// Span of a request. Empty when tracing is off.
+/// Span of a request, and whether its trace ID is random (the flag 0x02 of W3C Trace Context level 2). Empty when
+/// tracing is off.
 #[derive(Clone, Default)]
-pub struct RequestSpan(Option<Context>);
+pub struct RequestSpan(Option<Context>, bool);
 
 impl RequestSpan {
     pub fn start(operation: &'static str, method: &str, scheme: &'static str, uri: &Uri, headers: &HeaderMap) -> Self {
-        let Some(tracer) = TRACER.get() else { return RequestSpan(None) };
+        let Some(tracer) = TRACER.get() else { return RequestSpan(None, false) };
         let parent = TraceContextPropagator::new().extract(&Headers(headers));
+        // As the Java SDK: a trace started here has a random ID, one continued keeps the flag of its parent, which the
+        // propagator drops.
+        let random = !parent.span().span_context().is_valid()
+            || headers
+                .get("traceparent")
+                .and_then(|v| v.to_str().ok()?.rsplit_once('-'))
+                .and_then(|(_, flags)| u8::from_str_radix(flags, 16).ok())
+                .is_some_and(|flags| flags & RANDOM != 0);
         let mut attributes = vec![
             KeyValue::new("server.address", "kafka"),
             KeyValue::new("http.request.method", method.to_owned()),
@@ -65,7 +74,7 @@ impl RequestSpan {
             .with_kind(SpanKind::Server)
             .with_attributes(attributes)
             .start_with_context(tracer, &parent);
-        RequestSpan(Some(parent.with_span(span)))
+        RequestSpan(Some(parent.with_span(span)), random)
     }
 
     pub fn finish(&self, status: u16) {
@@ -88,14 +97,14 @@ impl RequestSpan {
             .with_kind(SpanKind::Producer)
             .with_attributes(attributes)
             .start_with_context(tracer, cx);
-        let value = carrier(&Context::new().with_remote_span_context(span.span_context().clone()));
+        let value = carrier(&Context::new().with_remote_span_context(span.span_context().clone()), self.1);
         span.end();
         value.map(|v| ("traceparent".to_owned(), v.into_bytes()))
     }
 
     /// Trace header for the HTTP response.
     pub fn response_header(&self) -> Option<(HeaderName, HeaderValue)> {
-        let value = HeaderValue::from_str(&carrier(self.0.as_ref()?)?).ok()?;
+        let value = HeaderValue::from_str(&carrier(self.0.as_ref()?, self.1)?).ok()?;
         Some((HeaderName::from_static("traceparent"), value))
     }
 
@@ -126,8 +135,36 @@ fn messaging(topic: &str) -> Vec<KeyValue> {
     vec![KeyValue::new("messaging.destination.name", topic.to_owned()), KeyValue::new("messaging.system", "kafka")]
 }
 
-fn carrier(cx: &Context) -> Option<String> {
+/// The random trace ID flag of W3C Trace Context level 2.
+const RANDOM: u8 = 0x02;
+
+fn carrier(cx: &Context, random: bool) -> Option<String> {
     let mut out: HashMap<String, String> = HashMap::new();
     TraceContextPropagator::new().inject_context(cx, &mut out);
-    out.remove("traceparent")
+    let value = out.remove("traceparent")?;
+    if !random {
+        return Some(value);
+    }
+    let (head, flags) = value.rsplit_once('-')?;
+    Some(format!("{head}-{:02x}", u8::from_str_radix(flags, 16).ok()? | RANDOM))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
+
+    #[test]
+    fn random_flag() {
+        let span = SpanContext::new(
+            TraceId::from_bytes(1u128.to_be_bytes()),
+            SpanId::from_bytes(2u64.to_be_bytes()),
+            TraceFlags::SAMPLED,
+            false,
+            TraceState::default(),
+        );
+        let cx = Context::new().with_remote_span_context(span);
+        assert_eq!(carrier(&cx, false).unwrap(), "00-00000000000000000000000000000001-0000000000000002-01");
+        assert_eq!(carrier(&cx, true).unwrap(), "00-00000000000000000000000000000001-0000000000000002-03");
+    }
 }

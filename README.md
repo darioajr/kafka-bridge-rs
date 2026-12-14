@@ -81,8 +81,10 @@ spec:
 ```
 
 [`deploy/strimzi/kafka-bridge.yaml`](deploy/strimzi/kafka-bridge.yaml) is a complete example with TLS and SCRAM-SHA-512.
-`lab/operator.sh up`, `test` and `down` check this on a local [kind](https://kind.sigs.k8s.io) cluster: three resources
-first run with the operator's Java image, then with this one, and have to give the same answers. See
+`lab/operator.sh up`, `test` and `down` check this on a local [kind](https://kind.sigs.k8s.io) cluster: six resources
+(no authentication, TLS, SCRAM-SHA-512, SCRAM-SHA-256, PLAIN, `custom`, both metrics types, tracing and logging) first
+run with the operator's Java image, then with this one, and have to give the same answers, metrics, spans and record
+trace headers; a change of log levels in the resource must apply without a restart. See
 [what the operator can configure](docs/compatibility.md#strimzi-cluster-operator).
 
 ## Deploy on OpenShift without the operator
