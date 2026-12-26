@@ -1,4 +1,4 @@
-# Pull requests and main: test, build and scan. Tags vX.Y.Z: also publish to Quay.
+# Pull requests and main: test, audit, build and scan. Tags vX.Y.Z: also publish to Quay and create the GitHub release.
 name: Image · Quay
 
 on:
@@ -47,6 +47,24 @@ jobs:
 
       - name: Format, lints and unit tests
         run: lab/dev.sh bash -c 'cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked'
+
+  audit:
+    name: Audit dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: cargo-audit@0.23.0
+
+      # Covers all severities, unlike the image scan. Unmaintained and unsound crates are only warnings. Does not hold
+      # back a release: advisories appear at any time, also for code that did not change.
+      - name: Vulnerable and yanked crates
+        run: cargo audit --deny yanked
 
   build:
     name: Build (${{ matrix.arch }})
@@ -189,3 +207,39 @@ jobs:
             docker buildx imagetools inspect "$QUAY_IMAGE:$version"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: Create the GitHub release
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
+        with:
+          tool: git-cliff@2.14.2
+
+      - name: Release with the changes since the previous tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # When the workflow runs again, notes edited by hand are kept.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME exists already."
+            exit 0
+          fi
+          git cliff --latest --strip all --output notes.md
+          {
+            echo
+            echo "### Image"
+            echo
+            echo "$QUAY_IMAGE:$version, for amd64 and arm64, with SBOM and provenance."
+          } >> notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$version" --notes-file notes.md

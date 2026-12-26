@@ -1,0 +1,42 @@
+# Changelog
+
+Changes per release, generated from the commits by [git-cliff](https://git-cliff.org).
+
+
+## [Unreleased]
+
+### Documentation
+
+- jvmOptions.javaSystemProperties is read, not ignored ([182730d](https://github.com/darioajr/kafka-bridge-rs/commit/182730dc0d0c505ac0e75ff8ea558f0d11986288))
+
+## [0.2.0] - 2026-12-14
+
+### Features
+
+- Java names for Kafka TLS settings ([0bb28b8](https://github.com/darioajr/kafka-bridge-rs/commit/0bb28b80ce5c0698414f4b6587a8c4c6d64cb639))
+- cipher suites and named groups for HTTPS ([55252f6](https://github.com/darioajr/kafka-bridge-rs/commit/55252f6641dc0af902f7ca9140cf3c5be996ba0c))
+- OAUTHBEARER login for Kafka ([1c4c4f8](https://github.com/darioajr/kafka-bridge-rs/commit/1c4c4f824f33005a06e495e890db25ddc70af35c))
+- OAUTHBEARER login for Kafka ([900eea1](https://github.com/darioajr/kafka-bridge-rs/commit/900eea1d55cecd920b4d2c88ea37ac12bef2dcf2))
+- JKS and PKCS#12 key and trust stores ([6851af6](https://github.com/darioajr/kafka-bridge-rs/commit/6851af6d92953f0e6f7617e70351d144c91ef28d))
+- auto.offset.reset=by_duration ([6fd907a](https://github.com/darioajr/kafka-bridge-rs/commit/6fd907a5e0c08072740bb47b012e705c6f4b3b8a))
+- Log4j 2 levels per logger, reloaded while running ([5eb4358](https://github.com/darioajr/kafka-bridge-rs/commit/5eb435873a845df5a5b18485a72e69567bb77ae1))
+- Kafka client metrics with the Java names and labels ([e39eaa8](https://github.com/darioajr/kafka-bridge-rs/commit/e39eaa861fd2e3f34f610a7828be87a01716ef33))
+- JMX exporter configuration for Kafka client metrics ([6c9752c](https://github.com/darioajr/kafka-bridge-rs/commit/6c9752c83cf16aeff6b000cbad3284cf0ccdcb9c))
+- messaging.client_id on producer spans, tracing compared with Java ([2f3905c](https://github.com/darioajr/kafka-bridge-rs/commit/2f3905c71fa089fd385a6a6f880144bccbd46d54))
+- JVM exit codes after signals ([66aeba9](https://github.com/darioajr/kafka-bridge-rs/commit/66aeba940710d1324622b22e360d27be99cf0bed))
+- Kerberos (SASL/GSSAPI) login for Kafka ([c9b91d6](https://github.com/darioajr/kafka-bridge-rs/commit/c9b91d64a19db93a6b989ad364773872ef066d32))
+
+### Bug fixes
+
+- Kerberos login checked at start, W3C random trace flag; operator checks ([e1b183a](https://github.com/darioajr/kafka-bridge-rs/commit/e1b183ac8af1a678a812f68036ba7637373e3931))
+
+### Documentation
+
+- run.py totals after by_duration ([2f91e48](https://github.com/darioajr/kafka-bridge-rs/commit/2f91e48e308f05e773e7d9e917bcb8f4be9838fb))
+
+## [0.1.0] - 2026-12-11
+
+### Features
+
+- image on quay and fixes ([1acabe0](https://github.com/darioajr/kafka-bridge-rs/commit/1acabe093be8d36c98f9235275e2d54cc820ca4b))
+
