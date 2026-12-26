@@ -152,7 +152,7 @@ class Runner:
     # -- scenario ------------------------------------------------------------------------------------------
     def scenario(self):
         for s in ("info", "routing", "admin", "validation", "produce", "consume", "consumer_errors",
-                  "offsets", "by_duration", "seek", "subscriptions", "edge", "forwarded"):
+                  "json_text", "offsets", "by_duration", "seek", "subscriptions", "edge", "forwarded"):
             getattr(self, "s_" + s)()
         return self.results
 
@@ -366,6 +366,38 @@ class Runner:
                                               "error_code": json.loads(data).get("error_code")})
         self.http("consume.mismatch.next-poll", "GET", base + "/records?timeout=300", headers={"Accept": JSON})
         self.http("consume.mismatch.delete", "DELETE", base)
+
+    def s_json_text(self):
+        """JSON as other producers may have written it, read by a JSON consumer. Bodies are compared as text."""
+        values = [
+            '{"id":1,"active":true,"amount":12.5,"note":"plain é🚀"}',
+            ' { "a" : [ 1 , 2.50 , null ] ,\r\n\t"b" : { } , "c" : [ ] } ',
+            '[0,-0,-0.0,1e5,1E-7,0.001,12345678.9,1.10,123456789012345678901234567890]',
+            '{"a":1,"b":0,"a":2}', '{"a":{"a":1},"b":[{"a":1},{"a":2}]}', '{"a":1,"\\u0061":2}',
+            r'"tab \t slash \/ quote \" unicode \u00e9 \ud83d\ude80 control \u001f"', '"\u007f\u2028"', '""', "true", "42",
+            json.dumps({f"k{i}": i for i in range(40)}), "[" * 70 + "]" * 70,
+            json.dumps({"long": "abcdefghijklmnopqrstuvwxyz" * 40}),
+        ]
+        self.create_topic("json-text", 1)
+        topic = self.topic("json-text")
+        self.http("json-text.produce", "POST", f"/topics/{topic}",
+                  {"records": [{"key": v, "value": v} for v in values]}, TEXT)
+        base = self.consumer("json-text.create", f"jt-{self.run}", "c", "json", **{"auto.offset.reset": "earliest"})
+        self.http("json-text.subscribe", "POST", base + "/subscription", {"topics": [topic]}, V2)
+        text, count, status = [], 0, None
+        for _ in range(60):
+            r, data = self.raw("GET", base + "/records?timeout=500", headers={"Accept": JSON})
+            status = r.status
+            if status != 200:
+                text.append(data.decode())
+                break
+            if data != b"[]":
+                text.append(data.decode()[1:-1])
+                count += len(json.loads(data))
+            if count >= len(values):
+                break
+        self.record("json-text.records", {"status": status, "count": count, "text": self.mask(",".join(text))})
+        self.http("json-text.delete", "DELETE", base)
 
     def s_consumer_errors(self):
         g = f"ce-{self.run}"

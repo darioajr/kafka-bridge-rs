@@ -7,7 +7,7 @@ configuration file as the Rust bridge. Each bridge has its own network and broke
 
 | Suite | Checks | Identical | Accepted | Unexplained |
 |---|---:|---:|---:|---:|
-| `conformance/run.py` | 403 | 397 | 6 | 0 |
+| `conformance/run.py` | 408 | 402 | 6 | 0 |
 | `conformance/variants.py` | 450 | 433 | 17 | 0 |
 
 A check compares status code, content type and body byte for byte. Only UUIDs, the current time and the order of
@@ -15,7 +15,8 @@ lists that Java returns in hash order are normalized. Side effects (records with
 timestamp, committed offsets, group state, topics) are read with Kafka's command line tools, not through the bridge.
 
 - **`run.py`**: routing, OpenAPI document, topic administration, request validation with all error texts, JSON, text
-  and binary records, polling, limits, commits, automatic commits, `auto.offset.reset=by_duration`, seeks,
+  and binary records, JSON texts as other producers may write them (white space, number formats, escapes, repeated
+  keys), polling, limits, commits, automatic commits, `auto.offset.reset=by_duration`, seeks,
   subscriptions and patterns, rebalances, `Forwarded` and `X-Forwarded-*` headers. It gives the same result with
   `bridge.producer.mode=per-connection`.
 - **`variants.py`**: CORS, disabled producer or consumer, idle consumer timeout, HTTPS with TLS 1.2 and 1.3, HTTP/2,

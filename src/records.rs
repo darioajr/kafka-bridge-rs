@@ -140,6 +140,7 @@ pub fn append_message(out: &mut Vec<u8>, format: Format, m: &BorrowedMessage<'_>
 fn append_payload(out: &mut Vec<u8>, format: Format, bytes: Option<&[u8]>) -> Result<(), String> {
     match (format, bytes) {
         (_, None) | (Format::Json, Some([])) => out.extend_from_slice(b"null"),
+        (Format::Json, Some(b)) if json::copy(out, b) => {}
         (Format::Json, Some(b)) => {
             let value: Value = serde_json::from_slice(b).map_err(|e| format!("Failed to decode:{e}"))?;
             json::write(out, &value);
