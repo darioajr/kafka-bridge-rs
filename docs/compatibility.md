@@ -156,7 +156,7 @@ above); the spans have the same names; and a change of `logging` in the resource
 | `logging` | Levels per logger, with the Java logger names. Changes apply without a restart, within the `monitorInterval` the operator sets |
 | `metricsConfig` | Both types, with the Kafka client metrics named as above: the exporter configuration of `jmxPrometheusExporter` (the ConfigMap the operator turns into `metrics-config.json`) and the allow list of `strimziMetricsReporter` |
 | `tracing` type `opentelemetry` | Yes, with the `OTEL_*` variables of `template.bridgeContainer.env` |
-| `jvmOptions` | Ignored |
+| `jvmOptions` | Only `javaSystemProperties`, for the properties that this bridge reads (OAuth, Kerberos and `log4j2.configurationFile`). JVM settings such as `-Xmx` are ignored |
 
 ## Deliberate design differences
 
