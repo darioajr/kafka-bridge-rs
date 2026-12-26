@@ -276,7 +276,8 @@ mod tests {
         let sent = server.join().unwrap();
         assert!(sent.starts_with("POST /token?x=1 HTTP/1.1\r\n"), "{sent}");
         assert!(sent.ends_with("\r\n\r\ngrant_type=client_credentials"), "{sent}");
-        let closed = format!("http://127.0.0.1:{port}/token");
-        assert!(post(&Request { url: &closed, ..request }).unwrap_err().starts_with("Failed to connect to:"));
+        // Not the port above: tests that run at the same time may be given it again.
+        let closed = "http://127.0.0.1:1/token";
+        assert!(post(&Request { url: closed, ..request }).unwrap_err().starts_with("Failed to connect to:"));
     }
 }
