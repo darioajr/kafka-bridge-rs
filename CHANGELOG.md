@@ -3,11 +3,23 @@
 Changes per release, generated from the commits by [git-cliff](https://git-cliff.org).
 
 
-## [Unreleased]
+## [0.2.1] - 2026-12-26
+
+### Performance
+
+- copy plain JSON records without parsing them into a tree ([9d2bb25](https://github.com/darioajr/kafka-bridge-rs/commit/9d2bb252d7013e98c4e071e012b391dbd87a841f))
 
 ### Documentation
 
 - jvmOptions.javaSystemProperties is read, not ignored ([182730d](https://github.com/darioajr/kafka-bridge-rs/commit/182730dc0d0c505ac0e75ff8ea558f0d11986288))
+
+### Tests
+
+- use a fixed closed port in the OAuth connection test ([2dfd3a1](https://github.com/darioajr/kafka-bridge-rs/commit/2dfd3a18e4f66e9f1f093486b3aafdcb1b4934fc))
+
+### Build and CI
+
+- cargo audit, changelog and GitHub release from tags ([7eef3ef](https://github.com/darioajr/kafka-bridge-rs/commit/7eef3ef3b7a97c105406dd6e09a2e35f97c47e0a))
 
 ## [0.2.0] - 2026-12-14
 

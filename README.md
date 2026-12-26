@@ -77,7 +77,7 @@ kind: KafkaBridge
 metadata:
   name: my-bridge
 spec:
-  image: quay.io/darioajr/kafka-bridge-rs:0.2.0
+  image: quay.io/darioajr/kafka-bridge-rs:0.2.1
 ```
 
 [`deploy/strimzi/kafka-bridge.yaml`](deploy/strimzi/kafka-bridge.yaml) is a complete example with TLS and SCRAM-SHA-512.
@@ -124,9 +124,9 @@ the dependencies with `cargo audit`. A tag publishes the image for amd64 and arm
 1. Once: create a Quay robot account with write permission, and store its name and token as the Actions secrets
    `QUAY_USERNAME` and `QUAY_PASSWORD`.
 2. Set `version` in `Cargo.toml` and run `lab/dev.sh cargo check` to update `Cargo.lock`. Update the
-   [changelog](CHANGELOG.md) with [git-cliff](https://git-cliff.org): `git cliff --tag v0.2.0 -o CHANGELOG.md`. Commit
-   all three as `chore: release 0.2.0`.
-3. `git tag v0.2.0 && git push origin v0.2.0`. The tag must match the version.
+   [changelog](CHANGELOG.md) with [git-cliff](https://git-cliff.org): `git cliff --tag v0.2.1 -o CHANGELOG.md`. Commit
+   all three as `chore: release 0.2.1`.
+3. `git tag v0.2.1 && git push origin v0.2.1`. The tag must match the version.
 
 Quay makes new repositories private. After the first release, make this one public in its settings.
 
