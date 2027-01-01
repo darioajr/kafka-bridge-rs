@@ -1,6 +1,7 @@
 # Toolchain stage: also used on its own (--target toolchain) as the development image.
 FROM registry.access.redhat.com/ubi9/ubi:latest AS toolchain
-RUN dnf install -y --nodocs --setopt=install_weak_deps=0 \
+# Only UBI repositories: on a host with a RHEL subscription, podman adds the RHEL ones, which may refuse access.
+RUN dnf install -y --disablerepo='*' --enablerepo='ubi-9-*' --nodocs --setopt=install_weak_deps=0 \
         cargo rustfmt clippy cmake gcc gcc-c++ make perl-core openssl-devel zlib-devel cyrus-sasl-devel krb5-devel \
     && dnf clean all
 
@@ -21,7 +22,8 @@ RUN /licenses.sh /licenses
 FROM registry.access.redhat.com/ubi9/ubi-micro:latest AS micro
 FROM registry.access.redhat.com/ubi9/ubi:latest AS rootfs
 COPY --from=micro / /rootfs/
-RUN dnf install -y --installroot /rootfs --releasever 9 --nodocs --setopt=install_weak_deps=0 \
+RUN dnf install -y --disablerepo='*' --enablerepo='ubi-9-*' --installroot /rootfs --releasever 9 --nodocs \
+        --setopt=install_weak_deps=0 \
         --setopt=reposdir=/etc/yum.repos.d openssl-libs zlib libstdc++ ca-certificates \
         cyrus-sasl-lib cyrus-sasl-gssapi krb5-libs krb5-workstation \
     && dnf --installroot /rootfs clean all \
