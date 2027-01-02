@@ -41,7 +41,7 @@ conformance/run.py                          # both stacks must be up
 
 lab/certs.sh                                # configuration variants need a secured broker, Keycloak and a KDC
 for i in java rust; do lab/stack.sh down $i; KAFKA_SECURE=1 KAFKA_OAUTH=1 KAFKA_KERBEROS=1 lab/stack.sh up $i; done
-conformance/variants.py
+conformance/variants.py                     # about 25 minutes; `--shard 1/4` runs a part, `kerberos` one variant
 
 bench/all.sh                                # more than three hours; stops and starts the stacks itself
 bench/report.py
@@ -117,9 +117,10 @@ oc start-build kafka-bridge-rs --from-dir=. --follow
 
 ## Release
 
-The workflow [`image-quay.yml`](.github/workflows/image-quay.yml) tests, builds and scans every pull request, and checks
-the dependencies with `cargo audit`. A tag publishes the image for amd64 and arm64, with SBOM and provenance, to
-`quay.io/darioajr/kafka-bridge-rs`, and creates the GitHub release with notes from the commit subjects:
+The workflow [`image-quay.yml`](.github/workflows/image-quay.yml) tests, builds and scans every pull request, runs both
+conformance suites against the Java bridge, and checks the dependencies with `cargo audit`. A tag publishes the image for
+amd64 and arm64, with SBOM and provenance, to `quay.io/darioajr/kafka-bridge-rs`, and creates the GitHub release with
+notes from the commit subjects. Nothing is published unless the tests, scans and conformance suites pass:
 
 1. Once: create a Quay robot account with write permission, and store its name and token as the Actions secrets
    `QUAY_USERNAME` and `QUAY_PASSWORD`.
