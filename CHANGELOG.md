@@ -3,6 +3,32 @@
 Changes per release, generated from the commits by [git-cliff](https://git-cliff.org).
 
 
+## [0.3.0] - 2027-01-02
+
+### Features
+
+- serve HTTPS with OpenSSL ([312260e](https://github.com/darioajr/kafka-bridge-rs/commit/312260e32d715d19a1a2a754a16c33de16dfb3e7))
+
+### Bug fixes
+
+- build the image with UBI repositories only ([d7f11a3](https://github.com/darioajr/kafka-bridge-rs/commit/d7f11a3bbaa1ee06331c3518ce27720f00034401))
+- build the lab KDC on Alpine, without a RHEL subscription ([bd8020b](https://github.com/darioajr/kafka-bridge-rs/commit/bd8020b7071ae62878ead4c494621c6f592bbb46))
+- answer at once when a consumer group is denied ([2ff323c](https://github.com/darioajr/kafka-bridge-rs/commit/2ff323c5f23ee51dfbcffeb1ff7697d436be31e7))
+
+### Performance
+
+- size the poll response from the previous one ([13e2f53](https://github.com/darioajr/kafka-bridge-rs/commit/13e2f5306496181c4d408ddd08cc09616cf4ad60))
+
+### Tests
+
+- resolve the broker's name without Podman's DNS ([0e73893](https://github.com/darioajr/kafka-bridge-rs/commit/0e73893bb3de758dbdd8b8e9308e8f2f8eb70261))
+- compare compressed records with the Java bridge ([965980b](https://github.com/darioajr/kafka-bridge-rs/commit/965980bc2e8c226a0964022a4a814afb7e444ba7))
+- retry TLS probes without DNS and compare a single traced poll ([3fc8e76](https://github.com/darioajr/kafka-bridge-rs/commit/3fc8e76a177403acd5df0d7b1305045fb462efba))
+
+### Build and CI
+
+- run the conformance suites on every change ([611cfe6](https://github.com/darioajr/kafka-bridge-rs/commit/611cfe6f4f0f76cda3e57867dea8ee5de2c6f1ce))
+
 ## [0.2.1] - 2026-12-26
 
 ### Performance
