@@ -362,6 +362,19 @@ class Variant(Runner):
         self.http(f"{case}.commit", "POST", base + "/offsets")
         self.http(f"{case}.delete", "DELETE", base)
 
+    def v_compression(self):
+        """Records sent with each `compression.type`, as the broker stores them."""
+        for codec in ("gzip", "snappy", "lz4", "zstd"):
+            self.start({"kafka.producer.compression.type": codec})
+            name = f"sent-{codec}"
+            self.create_topic(name, 1)
+            self.http(f"compression.{codec}.produce", "POST", f"/topics/{self.topic(name)}",
+                      {"records": [{"key": f"k{i}", "value": f"value {i} " + "abcdefghij" * 20} for i in range(50)]}, TEXT)
+            self.record(f"compression.{codec}.stored", {"codecs": self.codecs(name)})
+            self.dump(f"compression.{codec}.records", name, 50)
+        ready = self.start({"kafka.producer.compression.type": "bogus"}, wait_ready=False)
+        self.record("compression.unknown.ready", {"ready": ready})
+
     def v_auth(self):
         self.secure_setup()
         for case, props in (("scram512", sasl("SCRAM-SHA-512")), ("scram256", sasl("SCRAM-SHA-256")), ("plain", sasl("PLAIN")),

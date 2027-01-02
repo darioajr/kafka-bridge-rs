@@ -153,7 +153,7 @@ class Runner:
     # -- scenario ------------------------------------------------------------------------------------------
     def scenario(self):
         for s in ("info", "routing", "admin", "validation", "produce", "consume", "consumer_errors",
-                  "json_text", "offsets", "by_duration", "seek", "subscriptions", "edge", "forwarded"):
+                  "json_text", "compression", "offsets", "by_duration", "seek", "subscriptions", "edge", "forwarded"):
             getattr(self, "s_" + s)()
         return self.results
 
@@ -399,6 +399,28 @@ class Runner:
                 break
         self.record("json-text.records", {"status": status, "count": count, "text": self.mask(",".join(text))})
         self.http("json-text.delete", "DELETE", base)
+
+    def s_compression(self):
+        """Batches that other producers compressed, with each codec."""
+        for codec in ("gzip", "snappy", "lz4", "zstd"):
+            name = f"compressed-{codec}"
+            self.create_topic(name, 1)
+            lines = "".join(f"k{i}\tvalue {i} {'abcdefghij' * 20}\n" for i in range(100))
+            self.cli("kafka-console-producer.sh", "--topic", self.topic(name), "--compression-codec", codec,
+                     "--property", "parse.key=true", stdin=lines)
+            assert self.codecs(name) == [codec], f"the topic is not compressed with {codec}: {self.codecs(name)}"
+            base = self.consumer(f"compression.{codec}.create", f"cz-{self.run}-{codec}", "c", "text",
+                                 **{"auto.offset.reset": "earliest"})
+            self.http(f"compression.{codec}.subscribe", "POST", base + "/subscription", {"topics": [self.topic(name)]}, V2)
+            self.drain(f"compression.{codec}.records", base, TEXT, 100)
+            self.http(f"compression.{codec}.delete", "DELETE", base)
+
+    def codecs(self, name):
+        """Compression of the batches of partition 0, read from the broker's log file."""
+        out = subprocess.run(["podman", "exec", self.t["kafka"], "sh", "-c",
+                              f"/opt/kafka/bin/kafka-dump-log.sh --files $(find / -path '*/{self.topic(name)}-0/*.log' 2>/dev/null)"],
+                             capture_output=True, text=True, timeout=90).stdout
+        return sorted(set(re.findall(r"compresscodec: (\w+)", out)))
 
     def s_consumer_errors(self):
         g = f"ce-{self.run}"
