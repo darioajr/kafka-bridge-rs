@@ -8,7 +8,7 @@ configuration file as the Rust bridge. Each bridge has its own network and broke
 | Suite | Checks | Identical | Accepted | Unexplained |
 |---|---:|---:|---:|---:|
 | `conformance/run.py` | 424 | 418 | 6 | 0 |
-| `conformance/variants.py` | 481 | 463 | 18 | 0 |
+| `conformance/variants.py` | 513 | 490 | 23 | 0 |
 
 A check compares status code, content type and body byte for byte. Only UUIDs, the current time and the order of
 lists that Java returns in hash order are normalized. Side effects (records with partition, offset, headers and
@@ -83,10 +83,10 @@ Other limits:
   the process, because librdkafka has no setting for them: they go into OpenSSL's defaults, on top of the system
   configuration and its crypto policy. Producer, consumer and admin settings that differ in them are refused. The
   versions must form a range: `TLSv1.1,TLSv1.3` is refused. The TLS 1.2 suites apply to each client.
-- The API server offers only ECDHE key exchange with AES-GCM or ChaCha20: no DHE, CBC or RSA key exchange suites, even
-  when `http.ssl.enabled.cipher.suites` lists them, and the groups x25519, secp256r1, secp384r1 and the ML-KEM hybrids,
-  but not x448, secp521r1 or ffdhe. Others in the lists are skipped with a warning; if nothing is left, the bridge does
-  not start. As in Java, the server's order of cipher suites decides: the JDK's order by default, otherwise that of
+- The API server has the cipher suites and groups that the Java bridge offers by default, including DHE, CBC and RSA key
+  exchange, x448, secp521r1, ffdhe and X25519MLKEM768, as far as OpenSSL and the system's crypto policy allow them.
+  Others in `http.ssl.enabled.cipher.suites` and `http.ssl.named.groups` are skipped with a warning; if nothing is left,
+  the bridge does not start. As in Java, the server's order of cipher suites decides: the JDK's order by default, otherwise that of
   the Java bridge, which keeps the list in a hash set. The client's order of groups decides.
 - An OAuth login that fails when a Kafka client is created stops the start. Java keeps running without listening and
   never gets ready. A token is renewed before it expires, as the Java client does (`sasl.login.refresh.*`); a failed

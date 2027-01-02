@@ -198,6 +198,17 @@ OFFERS = {
     "tls13.p384": ["-tls1_3", "-groups", "secp384r1"],
     "tls13.p256": ["-tls1_3", "-groups", "prime256v1"],
     "tls13.x25519": ["-tls1_3", "-groups", "X25519"],
+    "tls13.p521": ["-tls1_3", "-groups", "secp521r1"],
+    "tls13.x448": ["-tls1_3", "-groups", "X448"],
+    "tls13.ffdhe2048": ["-tls1_3", "-groups", "ffdhe2048"],
+    "tls13.mlkem": ["-tls1_3", "-groups", "X25519MLKEM768"],
+    "tls12.p521-first": ["-tls1_2", "-cipher", "ECDHE-RSA-AES256-GCM-SHA384", "-groups", "secp521r1:X448:prime256v1"],
+    "tls12.dhe-gcm": ["-tls1_2", "-cipher", "DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384"],
+    "tls12.cbc-sha384": ["-tls1_2", "-cipher", "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES128-SHA256:ECDHE-RSA-AES256-SHA384"],
+    "tls12.cbc-sha": ["-tls1_2", "-cipher", "DHE-RSA-AES256-SHA:ECDHE-RSA-AES128-SHA"],
+    "tls12.rsa": ["-tls1_2", "-cipher", "AES128-SHA:AES256-SHA:AES128-GCM-SHA256"],
+    "alpn.unknown": ["-alpn", "foo"],
+    "alpn.http1-first": ["-alpn", "http/1.1,h2"],
 }
 
 
@@ -312,10 +323,15 @@ class Variant(Runner):
 
     def tls_probe(self, case, args):
         """Handshake with the API port from inside the stack's network: what was negotiated, or the alert."""
-        p = subprocess.run(["podman", "run", "--rm", "--network", f"kbrs-{self.name}", PROBE_IMAGE, "openssl", "s_client",
-                            "-connect", f"kbrs-bridge-{self.name}:8080", "-brief", *args],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-        out = p.stdout + p.stderr
+        for _ in range(10):
+            p = subprocess.run(["podman", "run", "--rm", "--network", f"kbrs-{self.name}", PROBE_IMAGE, "openssl", "s_client",
+                                "-connect", f"kbrs-bridge-{self.name}:8080", "-brief", *args],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+            out = p.stdout + p.stderr
+            # Podman's DNS can be away for a while when containers stop or start.
+            if "Name or service not known" not in out and "Temporary failure in name resolution" not in out:
+                break
+            time.sleep(1)
         got = dict(re.findall(r"^(Protocol version|Ciphersuite|Peer Temp Key): (.*)$", out, re.M))
         if "Ciphersuite" in got:
             self.record(case, {"protocol": got["Protocol version"], "suite": got["Ciphersuite"], "key": got.get("Peer Temp Key")})
@@ -334,6 +350,12 @@ class Variant(Runner):
              ("tls12.aes256-first", "tls12.aes256-only", "tls13.aes256-first")),
             ("tls13-suite", {"http.ssl.enabled.cipher.suites": "TLS_AES_128_GCM_SHA256,TLS_CHACHA20_POLY1305_SHA256"},
              ("tls13.aes256-first", "tls13.aes128-chacha", "tls12.aes128-first")),
+            ("dhe-cbc-suites", {"http.ssl.enabled.cipher.suites": "TLS_DHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,"
+                                "TLS_RSA_WITH_AES_128_CBC_SHA"}, ("tls12.dhe-gcm", "tls12.cbc-sha", "tls12.rsa", "tls13.p384")),
+            ("groups-x448-ffdhe", {"http.ssl.named.groups": "x448,ffdhe2048"}, ("tls13.x448", "tls13.ffdhe2048", "tls13.p384")),
+            # The limits of the Kafka clients are not those of the server.
+            ("kafka-limits", {"kafka.security.protocol": "SSL", "kafka.ssl.enabled.protocols": "TLSv1.3",
+                              "kafka.ssl.cipher.suites": "TLS_AES_128_GCM_SHA256"}, ("tls12.aes128-first", "tls13.aes128-first", "tls13.aes128-chacha")),
             ("groups-p384", {"http.ssl.named.groups": "secp384r1,bogus"},
              ("tls13.p384", "tls13.p256", "tls13.x25519", "tls12.p256-first")),
             # Java splits lists without trimming: " x25519" is not a group.
@@ -558,17 +580,23 @@ class Variant(Runner):
         traced("tracing.create", "POST", f"/consumers/{group}",
                {"name": name, "format": "text", "auto.offset.reset": "earliest"}, V2)
         traced("tracing.subscribe", "POST", base + "/subscription", {"topics": [topic]}, V2)
-        got = []
-        for _ in range(20):
-            case = f"tracing.poll{len([c for c in traces if c.startswith('tracing.poll')])}"
-            r, data = self.raw("GET", f"{base}/records?timeout=1000", headers={"Accept": TEXT, "traceparent":
-                               f"00-{(trace := uuid.uuid4().hex)}-{uuid.uuid4().hex[:16]}-01"})
-            batch = json.loads(data) if r.status == 200 else []
-            if batch:
-                traces[case] = trace
-                got += batch
-            if len(got) >= 5:
+        # One poll may return the records of one partition only. To compare the same spans, read again from the beginning
+        # until a single poll returns them all.
+        for attempt in range(10):
+            polls, got = {}, []
+            for _ in range(20):
+                trace = uuid.uuid4().hex
+                r, data = self.raw("GET", f"{base}/records?timeout=1000",
+                                   headers={"Accept": TEXT, "traceparent": f"00-{trace}-{uuid.uuid4().hex[:16]}-01"})
+                if batch := json.loads(data) if r.status == 200 else []:
+                    polls[f"tracing.poll{len(polls)}"] = trace
+                    got += batch
+                if len(got) >= 5:
+                    break
+            if len(polls) == 1:
                 break
+            self.raw("POST", base + "/positions/beginning", {"partitions": [{"topic": topic, "partition": p} for p in (0, 1)]}, V2)
+        traces.update(polls)
         self.record("tracing.polled", {"records": len(got)})
         traced("tracing.commit", "POST", base + "/offsets", None, V2)
         traced("tracing.delete", "DELETE", base)

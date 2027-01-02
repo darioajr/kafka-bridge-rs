@@ -67,6 +67,9 @@ the configuration file, as the Strimzi operator mounts it, else the defaults of 
 none for `/healthy`, `/ready` and `/metrics`. With `monitorInterval` set, changes apply without a restart. `RUST_LOG`,
 for development, replaces all of this.
 
+HTTPS (`http.ssl.*`) uses the OpenSSL of the image, as the Kafka clients do: it has the cipher suites and groups of the
+Java bridge and follows the crypto policy of the system.
+
 ## Run it with the Strimzi operator
 
 Set `spec.image` of a `KafkaBridge` resource. Nothing else changes; remove the line to go back to the Java bridge.
@@ -108,6 +111,7 @@ oc start-build kafka-bridge-rs --from-dir=. --follow
 | `src/kafka.rs`, `src/config.rs` | Configuration and error translation |
 | `src/oauth/`, `src/kerberos.rs`, `src/stores.rs` | OAUTHBEARER and Kerberos logins, JKS and PKCS#12 stores |
 | `src/kafka_metrics.rs`, `src/jmx_exporter.rs`, `src/metrics.rs` | Kafka client metrics, the rules of the Prometheus JMX exporter |
+| `src/tls.rs`, `src/openssl.rs` | HTTPS of the API server, TLS settings of the Kafka clients |
 | `src/telemetry.rs`, `src/logging.rs` | OpenTelemetry tracing, Log4j 2 levels |
 | `src/records.rs`, `src/json.rs` | JSON, text and binary formats, JSON written as Jackson does |
 | `conformance/` | Differential tests against the Java bridge |
