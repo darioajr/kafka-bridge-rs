@@ -37,7 +37,7 @@ Outside of the lab: `kafka-bridge-rs --config-file=bridge.properties`.
 lab/dev.sh cargo test                       # unit tests
 lab/dev.sh cargo clippy --all-targets
 
-conformance/run.py                          # both stacks must be up
+conformance/run.py                          # both stacks must be up, without the KAFKA_* settings below
 
 lab/certs.sh                                # configuration variants need a secured broker, Keycloak and a KDC
 for i in java rust; do lab/stack.sh down $i; KAFKA_SECURE=1 KAFKA_OAUTH=1 KAFKA_KERBEROS=1 lab/stack.sh up $i; done

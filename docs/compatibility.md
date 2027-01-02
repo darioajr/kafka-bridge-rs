@@ -7,8 +7,8 @@ configuration file as the Rust bridge. Each bridge has its own network and broke
 
 | Suite | Checks | Identical | Accepted | Unexplained |
 |---|---:|---:|---:|---:|
-| `conformance/run.py` | 408 | 402 | 6 | 0 |
-| `conformance/variants.py` | 450 | 433 | 17 | 0 |
+| `conformance/run.py` | 424 | 418 | 6 | 0 |
+| `conformance/variants.py` | 481 | 463 | 18 | 0 |
 
 A check compares status code, content type and body byte for byte. Only UUIDs, the current time and the order of
 lists that Java returns in hash order are normalized. Side effects (records with partition, offset, headers and
@@ -16,14 +16,16 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
 
 - **`run.py`**: routing, OpenAPI document, topic administration, request validation with all error texts, JSON, text
   and binary records, JSON texts as other producers may write them (white space, number formats, escapes, repeated
-  keys), polling, limits, commits, automatic commits, `auto.offset.reset=by_duration`, seeks,
+  keys), records that other producers compressed with gzip, snappy, lz4 and zstd, polling, limits, commits, automatic commits, `auto.offset.reset=by_duration`, seeks,
   subscriptions and patterns, rebalances, `Forwarded` and `X-Forwarded-*` headers. It gives the same result with
   `bridge.producer.mode=per-connection`.
-- **`variants.py`**: CORS, disabled producer or consumer, idle consumer timeout, HTTPS with TLS 1.2 and 1.3, HTTP/2,
+- **`variants.py`**: CORS, disabled producer or consumer, `compression.type` of the producer with each codec, as the
+  broker stores the batches, idle consumer timeout, HTTPS with TLS 1.2 and 1.3, HTTP/2,
   cipher suites and named groups of the API server and which of them a client gets,
   Kafka over TLS with SCRAM-SHA-512, SCRAM-SHA-256, PLAIN and client certificates, `ssl.enabled.protocols`,
   `ssl.protocol` and `ssl.cipher.suites` of the Kafka clients, including combinations that leave nothing to
-  negotiate, wrong password, denied topics and groups, SIGTERM with a request in progress, and the exit codes
+  negotiate, wrong password, denied topics and groups (also commits before the first poll, after records were read
+  from a given position, and while closing), SIGTERM with a request in progress, and the exit codes
   after SIGTERM, SIGINT and SIGHUP (those of the JVM: 143, 130, 129) and after a failed start.
   OAUTHBEARER against Keycloak with the Strimzi OAuth library: client secret over HTTP and HTTPS, password grant,
   scope and audience, refresh token, fixed access token, client assertion, and a wrong secret; and with the Kafka
@@ -55,6 +57,7 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
 | Commit of a negative offset, seek without partition number | 500, plain text | 500, JSON error like all others |
 | Record with `"timestamp": 0` | Stored as 0 | Stored as the current time: librdkafka reads 0 as "not set" when it creates the record, and its API has no other way to pass a timestamp (Kafka refuses negative ones) |
 | Unknown name in `http.ssl.enabled.cipher.suites` | Starts, then fails every TLS handshake | Refuses to start |
+| Unknown `compression.type` of the producer | Starts, then answers every produce request with 500 | Refuses to start |
 | `http.port` that is not a number | Logs nothing, never listens and never exits | Exits with code 1 |
 | `http.management.port` equal to `http.port` | Starts both servers on that port, which Vert.x shares between them | Exits with code 1 (port in use) |
 | TLS 1.3 client without a group in common | Alert `unexpected_message` | Alert `handshake_failure` |

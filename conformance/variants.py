@@ -12,7 +12,7 @@ and, for the TLS handshakes of httpstls and the tokens of oauth, the toolchain i
 import argparse, base64, http.client, json, os, pathlib, re, ssl, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from run import BIN, JSON, TARGETS, TEXT, V2, Runner
+from run import BIN, JSON, TARGETS, TEXT, V2, Runner, report_slow
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BASE = (ROOT / "lab/config/bridge.properties").read_text()
@@ -361,6 +361,19 @@ class Variant(Runner):
         self.record(f"{case}.poll", {"has own record": case in got, "error": got if isinstance(got, str) else None})
         self.http(f"{case}.commit", "POST", base + "/offsets")
         self.http(f"{case}.delete", "DELETE", base)
+
+    def v_compression(self):
+        """Records sent with each `compression.type`, as the broker stores them."""
+        for codec in ("gzip", "snappy", "lz4", "zstd"):
+            self.start({"kafka.producer.compression.type": codec})
+            name = f"sent-{codec}"
+            self.create_topic(name, 1)
+            self.http(f"compression.{codec}.produce", "POST", f"/topics/{self.topic(name)}",
+                      {"records": [{"key": f"k{i}", "value": f"value {i} " + "abcdefghij" * 20} for i in range(50)]}, TEXT)
+            self.record(f"compression.{codec}.stored", {"codecs": self.codecs(name)})
+            self.dump(f"compression.{codec}.records", name, 50)
+        ready = self.start({"kafka.producer.compression.type": "bogus"}, wait_ready=False)
+        self.record("compression.unknown.ready", {"ready": ready})
 
     def v_auth(self):
         self.secure_setup()
@@ -815,8 +828,36 @@ rules:
             if r.status != 200:
                 break
         self.record("acl.group.poll", {"status": r.status, "body": data.decode()})
+        self.http("acl.group.poll-again", "GET", base + "/records?timeout=300", headers={"Accept": TEXT})
         self.http("acl.group.commit", "POST", base + "/offsets", {"offsets": [{"topic": self.topic("acl"), "partition": 0, "offset": 0}]}, V2)
         self.http("acl.group.delete", "DELETE", base)
+        # Read from a given position, which needs no group, with more records waiting; then commit.
+        base = self.consumer("acl.group.prefetched.create", f"no-{self.run}-prefetched", "c", "text", **{"enable.auto.commit": False})
+        partition = {"topic": self.topic("acl"), "partition": 0}
+        self.http("acl.group.prefetched.seed", "POST", f"/topics/{self.topic('acl')}", {"records": [{"value": f"v{i}"} for i in range(1200)]}, TEXT,
+                  body_mask=lambda b: re.sub(r'"offset":\d+', '"offset":<n>', b))
+        self.http("acl.group.prefetched.assign", "POST", base + "/assignments", {"partitions": [partition]}, V2)
+        self.http("acl.group.prefetched.positions", "POST", base + "/positions", {"offsets": [{**partition, "offset": 0}]}, V2)
+        next_offsets = []
+        for step in ("first", "after-commit"):
+            r, data = self.raw("GET", base + "/records?timeout=5000", headers={"Accept": TEXT})
+            records = json.loads(data)
+            self.record(f"acl.group.prefetched.{step}", {"status": r.status, "gap": next_offsets != [] and records[0]["offset"] != next_offsets[-1]}
+                        if r.status == 200 else {"status": r.status, "body": data.decode()})
+            if r.status == 200:
+                next_offsets.append(records[-1]["offset"] + 1)
+            self.http(f"acl.group.prefetched.{step}.commit", "POST", base + "/offsets", {"offsets": [{**partition, "offset": 1}]}, V2)
+        self.http("acl.group.prefetched.delete", "DELETE", base)
+        # Commits that are the first request of the consumer to the group, then one while closing with a position.
+        base = self.consumer("acl.group.first-commit.create", f"no-{self.run}-first", "c", "text")
+        self.http("acl.group.first-commit", "POST", base + "/offsets", {"offsets": [{"topic": self.topic("acl"), "partition": 0, "offset": 0}]}, V2)
+        self.http("acl.group.first-commit.delete", "DELETE", base)
+        base = self.consumer("acl.group.seek.create", f"no-{self.run}-seek", "c", "text")
+        self.http("acl.group.seek.assign", "POST", base + "/assignments", {"partitions": [partition]}, V2)
+        self.http("acl.group.seek.positions", "POST", base + "/positions", {"offsets": [{**partition, "offset": 0}]}, V2)
+        t0 = time.time()
+        self.http("acl.group.seek.delete", "DELETE", base)
+        self.record("acl.group.seek.delete.fast", {"within 15s": time.time() - t0 < 15})
         self.dump_count("acl.side-effect", d)
 
     def dump_count(self, case, topic):
@@ -970,6 +1011,7 @@ def main():
         else:
             counts["unexplained"] += 1
             print(f"DIFF    {case}\n     java: {json.dumps(j)[:700]}\n     rust: {json.dumps(r)[:700]}")
+    report_slow()
     print("\n" + ", ".join(f"{n} {k}" for k, n in counts.items()))
     return 1 if counts["unexplained"] else 0
 
