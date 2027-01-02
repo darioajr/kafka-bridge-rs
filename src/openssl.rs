@@ -3,7 +3,8 @@
 //! librdkafka passes `ssl.cipher.suites` to OpenSSL as a cipher list, which only covers TLS 1.2 and older, and has no
 //! setting for TLS 1.3 cipher suites or protocol versions. Those are applied to the whole process instead, through
 //! the `system_default` section of an OpenSSL configuration derived from the system one, which OpenSSL applies to
-//! every TLS context it creates. The Kafka clients of the bridge are the only users of OpenSSL in the process.
+//! every TLS context it creates. The API server (see tls.rs) sets versions, suites and groups on its own context, so that
+//! these restrictions do not reach it.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_void};
 use std::fmt::Write as _;
@@ -95,7 +96,7 @@ pub struct Limits {
 
 /// Name of a cipher suite in OpenSSL, from its IANA name as Java uses it. `None` for signaling values, which OpenSSL
 /// sends on its own.
-fn openssl_name(java: &str) -> Result<Option<String>, String> {
+pub fn openssl_name(java: &str) -> Result<Option<String>, String> {
     if matches!(java, "TLS_EMPTY_RENEGOTIATION_INFO_SCSV" | "TLS_FALLBACK_SCSV") {
         return Ok(None);
     }
@@ -109,7 +110,7 @@ fn openssl_name(java: &str) -> Result<Option<String>, String> {
 }
 
 /// TLS 1.3 suites have no key exchange in their name.
-fn is_tls13(java: &str) -> bool {
+pub fn is_tls13(java: &str) -> bool {
     !java.contains("_WITH_")
 }
 
@@ -325,8 +326,22 @@ fn load(limits: &Limits) -> Result<(), String> {
     if loaded == 1 { Ok(()) } else { Err("OpenSSL refused the TLS settings of the Kafka clients".into()) }
 }
 
-/// What a new TLS context gets: versions and TLS 1.3 suites.
-fn context_settings() -> Result<(c_long, c_long, Vec<String>), String> {
+/// Suites that the system's crypto policy allows, in OpenSSL names. Those of TLS 1.3 are read from the configuration, as
+/// new contexts may carry the restrictions of the Kafka clients; `None` allows all.
+pub fn system_suites() -> Result<(Vec<String>, Option<Vec<String>>), String> {
+    let tls12 = context_settings()?.3;
+    let tls13 = system()
+        .tls
+        .into_iter()
+        .find(|(name, _)| name.strip_prefix("TLS.").unwrap_or(name).eq_ignore_ascii_case("Ciphersuites"));
+    Ok((tls12, tls13.map(|(_, list)| list.split(':').map(|s| s.trim().to_owned()).collect())))
+}
+
+/// Versions, TLS 1.3 suites and other suites.
+type Settings = (c_long, c_long, Vec<String>, Vec<String>);
+
+/// What a new TLS context gets.
+fn context_settings() -> Result<Settings, String> {
     // SAFETY: the context is created and freed here; cipher names are static strings.
     unsafe {
         let ctx = SSL_CTX_new(TLS_client_method());
@@ -337,21 +352,21 @@ fn context_settings() -> Result<(c_long, c_long, Vec<String>), String> {
         let min = SSL_CTX_ctrl(ctx, SSL_CTRL_GET_MIN_PROTO_VERSION, 0, std::ptr::null_mut());
         let max = SSL_CTX_ctrl(ctx, SSL_CTRL_GET_MAX_PROTO_VERSION, 0, std::ptr::null_mut());
         let ciphers = SSL_CTX_get_ciphers(ctx);
-        let mut tls13 = Vec::new();
+        let (mut tls13, mut others) = (Vec::new(), Vec::new());
         for i in 0..if ciphers.is_null() { 0 } else { OPENSSL_sk_num(ciphers) } {
             let cipher = OPENSSL_sk_value(ciphers, i);
-            if CStr::from_ptr(SSL_CIPHER_get_version(cipher)) == c"TLSv1.3" {
-                tls13.push(CStr::from_ptr(SSL_CIPHER_get_name(cipher)).to_string_lossy().into_owned());
-            }
+            let name = CStr::from_ptr(SSL_CIPHER_get_name(cipher)).to_string_lossy().into_owned();
+            let is_tls13 = CStr::from_ptr(SSL_CIPHER_get_version(cipher)) == c"TLSv1.3";
+            if is_tls13 { tls13.push(name) } else { others.push(name) }
         }
         SSL_CTX_free(ctx);
-        Ok((min, max, tls13))
+        Ok((min, max, tls13, others))
     }
 }
 
 /// OpenSSL loads its configuration once: it fails to apply the restrictions if something initialized it before.
 fn verify(limits: &Limits) -> Result<(), String> {
-    let (min, max, tls13) = context_settings()?;
+    let (min, max, tls13, _) = context_settings()?;
     let suites_ok = limits.suites13.as_ref().is_none_or(|wanted| {
         let mut got = tls13.clone();
         let mut wanted = wanted.clone();
@@ -482,7 +497,7 @@ mod tests {
             ("ssl.cipher.suites", "TLS_AES_128_GCM_SHA256,TLS_CHACHA20_POLY1305_SHA256"),
         ]);
         configure(&[("producer.", &client), ("admin.", &client)]).unwrap();
-        let (min, max, mut tls13) = context_settings().unwrap();
+        let (min, max, mut tls13, _) = context_settings().unwrap();
         tls13.sort();
         assert_eq!((min, max), (Version::Tls13.number(), Version::Tls13.number()));
         assert_eq!(tls13, ["TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"]);
