@@ -1,4 +1,4 @@
-# Pull requests and main: test, audit, build and scan. Tags vX.Y.Z: also publish to Quay and create the GitHub release.
+# Pull requests and main: test, audit, build, scan and compare with the Java bridge. Tags vX.Y.Z: also publish to Quay and create the GitHub release.
 name: Image · Quay
 
 on:
@@ -124,6 +124,18 @@ jobs:
           docker rm -f smoke
           rm -r config
 
+      - name: Save the image for the conformance suites
+        if: matrix.arch == 'amd64'
+        run: docker save localhost/kafka-bridge-rs:latest | gzip -1 > image.tar.gz
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.arch == 'amd64'
+        with:
+          name: image-amd64
+          path: image.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Run under the Strimzi Cluster Operator
         if: matrix.arch == 'amd64'
         env:
@@ -168,9 +180,74 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  conformance:
+    name: Conformance (${{ matrix.suite }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        # variants.py restarts the bridges for each configuration, so its parts need machines of their own.
+        suite: [run.py, variants.py 1/4, variants.py 2/4, variants.py 3/4, variants.py 4/4]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image-amd64
+
+      - name: Load the image
+        run: |
+          podman load -i image.tar.gz
+          rm image.tar.gz
+          podman image exists localhost/kafka-bridge-rs:latest
+
+      - name: Default configuration
+        if: matrix.suite == 'run.py'
+        run: |
+          mkdir -p target/variants
+          lab/stack.sh up java
+          lab/stack.sh up rust
+          conformance/run.py --json target/variants/results.json
+
+      - name: Other configurations
+        if: matrix.suite != 'run.py'
+        env:
+          SUITE: ${{ matrix.suite }}
+          KAFKA_SECURE: 1
+          KAFKA_OAUTH: 1
+          KAFKA_KERBEROS: 1
+        run: |
+          lab/dev.sh true
+          lab/certs.sh
+          lab/stack.sh up java
+          lab/stack.sh up rust
+          conformance/variants.py --shard "${SUITE#variants.py }"
+
+      - name: Container logs
+        if: failure()
+        run: |
+          podman ps -a
+          for c in $(podman ps -a --format '{{.Names}}'); do
+            echo "::group::$c"
+            podman logs --tail 200 "$c" 2>&1 || true
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: conformance-${{ strategy.job-index }}
+          path: target/variants/results.json
+          if-no-files-found: ignore
+          retention-days: 14
+
   publish:
     name: Publish version and latest
-    needs: build
+    needs: [build, conformance]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     timeout-minutes: 15

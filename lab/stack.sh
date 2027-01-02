@@ -140,7 +140,8 @@ start_kafka() {
   [ -n "${KAFKA_OAUTH:-}" ] && start_keycloak
   [ -n "${KAFKA_KERBEROS:-}" ] && start_kdc
   podman container exists "$kafka" && return 0
-  podman run -d --name "$kafka" --network "$net" --network-alias kafka \
+  # The command-line tools in this container must find the advertised name also while Podman restarts its DNS.
+  podman run -d --name "$kafka" --network "$net" --network-alias kafka --add-host kafka:127.0.0.1 \
     ${KAFKA_CPUSET:+--cpuset-cpus "$KAFKA_CPUSET"} --memory 2g \
     -e KAFKA_HEAP_OPTS="-Xms1g -Xmx1g" \
     -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \

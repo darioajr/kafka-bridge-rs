@@ -7,8 +7,9 @@ Needs both stacks started with a secured broker, Keycloak and the KDC:
 and, for the TLS handshakes of httpstls and the tokens of oauth, the toolchain image that `lab/dev.sh true` builds.
 
   conformance/variants.py [variant...]      run all or the given variants and compare
+  conformance/variants.py --shard 1/4       run one of four parts, for parallel runs on separate machines
 """
-import base64, http.client, json, os, pathlib, re, ssl, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
+import argparse, base64, http.client, json, os, pathlib, re, ssl, subprocess, sys, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from run import BIN, JSON, TARGETS, TEXT, V2, Runner
@@ -933,13 +934,26 @@ def run(name, variants, run_id):
         v.t0 = time.time()
         getattr(v, "v_" + x)()
         v.run = run_id + x[:2]  # topics of the next variant
+        print(f"{name}: {x} took {time.time() - v.t0:.0f}s", file=sys.stderr, flush=True)
     v.start({})
     return v.results
 
 
 def main():
     every = [m[2:] for m in dir(Variant) if m.startswith("v_")]
-    variants = sys.argv[1:] or every
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("variants", nargs="*", metavar="variant", help=", ".join(every))
+    ap.add_argument("--shard", metavar="N/COUNT", help="run every COUNTth variant, starting with the Nth")
+    a = ap.parse_args()
+    variants = a.variants or every
+    if unknown := set(variants) - set(every):
+        ap.error(f"unknown variants: {', '.join(sorted(unknown))}")
+    if a.shard:
+        n, count = map(int, a.shard.split("/"))
+        if not 1 <= n <= count <= len(variants):
+            ap.error(f"invalid shard: {a.shard}")
+        variants = variants[n - 1::count]
+    print("variants: " + " ".join(variants), file=sys.stderr, flush=True)
     from expected import ACCEPTED
     run_id = format(int(time.time()), "x")
     with ThreadPoolExecutor() as pool:
