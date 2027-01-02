@@ -118,6 +118,7 @@ class Runner:
 
     def committed(self, case, group):
         out = self.cli("kafka-consumer-groups.sh", "--describe", "--group", group, "--offsets")
+        assert "TimeoutException" not in out, out
         rows = [l.split()[1:4] for l in out.splitlines() if l.startswith(group + " ")]
         self.record(case, {"committed": sorted(rows)})
 
