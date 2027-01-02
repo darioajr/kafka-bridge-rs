@@ -1,7 +1,9 @@
-# Kerberos KDC for the lab (see kdc.sh).
-FROM registry.access.redhat.com/ubi9/ubi:latest
-RUN dnf install -y --nodocs --setopt=install_weak_deps=0 krb5-server krb5-workstation && dnf clean all
-COPY kdc.conf /var/kerberos/krb5kdc/kdc.conf
+# Kerberos KDC for the lab (see kdc.sh). Only the lab runs it. UBI has no krb5-server package, and the RHEL one needs a
+# subscription; Alpine has it, is small, and vulnerability scanners cover it.
+# The package krb5 has kinit, which conformance/variants.py runs here.
+FROM docker.io/library/alpine:3.25
+RUN apk upgrade --no-cache && apk add --no-cache krb5 krb5-server
+COPY kdc.conf /var/lib/krb5kdc/kdc.conf
 COPY krb5.conf /etc/krb5.conf
 COPY --chmod=755 kdc.sh /kdc.sh
 CMD ["/kdc.sh"]
