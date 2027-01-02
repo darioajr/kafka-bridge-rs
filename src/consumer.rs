@@ -25,6 +25,9 @@ use crate::records::{self, Format};
 
 pub type Partition = (String, i32);
 
+/// Most memory reserved for a response before its records are known.
+const MAX_RESERVED: usize = 1024 * 1024;
+
 /// Where the next record of a partition is read from.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Position {
@@ -373,6 +376,8 @@ pub struct Consumer {
     manual_started: bool,
     pattern: Option<Pattern>,
     max_poll_records: usize,
+    /// Size of the last response with records, to reserve memory for the next one.
+    response_size: usize,
     auto_commit_interval: Duration,
     next_auto_commit: Instant,
     metadata_max_age: Duration,
@@ -438,6 +443,7 @@ impl Consumer {
             manual_started: false,
             pattern: None,
             max_poll_records: kafka::number(&props, "max.poll.records", 500).map_err(invalid)?.max(1) as usize,
+            response_size: 4096,
             auto_commit_interval,
             next_auto_commit: Instant::now() + auto_commit_interval,
             metadata_max_age: kafka::millis(&props, "metadata.max.age.ms", 300_000).map_err(invalid)?,
@@ -550,19 +556,25 @@ impl Consumer {
         self.refresh_pattern(timeout)?;
         self.apply_positions(timeout)?;
 
-        let mut out = Vec::with_capacity(4096);
-        out.push(b'[');
+        let mut out = vec![b'['];
+        let mut partition: Partition = (String::new(), -1);
         let mut failure = None;
         let mut count = 0;
         while count < self.max_poll_records {
             let wait = if count == 0 { deadline.saturating_duration_since(Instant::now()) } else { Duration::ZERO };
             match self.client.poll(wait) {
                 Some(Ok(m)) => {
-                    let partition = (m.topic().to_owned(), m.partition());
+                    // Records mostly come in runs from one partition.
+                    if partition.1 != m.partition() || partition.0 != m.topic() {
+                        partition = (m.topic().to_owned(), m.partition());
+                    }
                     match self.shared.slots().get_mut(&partition) {
                         Some(slot) => slot.position = Position::At(m.offset() + 1),
                         // Already fetched when the partition was taken away.
                         None => continue,
+                    }
+                    if count == 0 {
+                        out.reserve(self.response_size);
                     }
                     count += 1;
                     if let Some(metrics) = &self.shared.refusal.1 {
@@ -599,6 +611,9 @@ impl Consumer {
             Some(message) => Err((406, message)),
             None => {
                 out.push(b']');
+                if count > 0 {
+                    self.response_size = out.len().min(MAX_RESERVED);
+                }
                 Ok(out)
             }
         }
