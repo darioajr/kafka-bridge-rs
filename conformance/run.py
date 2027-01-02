@@ -25,6 +25,18 @@ UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 NOW_TS = re.compile(r'"timestamp":1[7-9]\d{11}')
 
 
+# Duration of each request, by bridge and case.
+SECONDS = {}
+
+
+def report_slow():
+    """Requests with the same answer that take much longer than in the Java bridge. Only a hint: machines vary."""
+    for (name, case), java in SECONDS.items():
+        rust = SECONDS.get(("rust", case))
+        if name == "java" and rust is not None and rust > java + 5:
+            print(f"SLOW    {case}: {rust:.1f}s, in Java {java:.1f}s")
+
+
 def b64(s):
     return base64.b64encode(s.encode() if isinstance(s, str) else s).decode()
 
@@ -75,8 +87,10 @@ class Runner:
         self.results[case] = value
 
     def http(self, case, method, path, body=None, ctype=None, headers=None, mgmt=False, show_headers=(), body_mask=None):
+        t0 = time.time()
         try:
             r, data = self.raw(method, path, body, ctype, headers, mgmt)
+            SECONDS[self.name, case] = time.time() - t0
         except TimeoutError:
             self.fresh()
             self.record(case, {"status": "no response within 60s"})
@@ -835,6 +849,7 @@ def main():
             for k in sorted(set(j) | set(rr or {})):
                 if rr is None or j.get(k) != rr.get(k):
                     print(f"   {k}\n     java: {str(j.get(k))[:600]}\n     rust: {str((rr or {}).get(k))[:600]}")
+    report_slow()
     print(f"\n{same} identical, {accepted} accepted differences, {diff} unexplained differences, of {same + accepted + diff}")
     return 1 if diff else 0
 

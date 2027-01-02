@@ -8,7 +8,7 @@ configuration file as the Rust bridge. Each bridge has its own network and broke
 | Suite | Checks | Identical | Accepted | Unexplained |
 |---|---:|---:|---:|---:|
 | `conformance/run.py` | 424 | 418 | 6 | 0 |
-| `conformance/variants.py` | 463 | 445 | 18 | 0 |
+| `conformance/variants.py` | 481 | 463 | 18 | 0 |
 
 A check compares status code, content type and body byte for byte. Only UUIDs, the current time and the order of
 lists that Java returns in hash order are normalized. Side effects (records with partition, offset, headers and
@@ -24,7 +24,8 @@ timestamp, committed offsets, group state, topics) are read with Kafka's command
   cipher suites and named groups of the API server and which of them a client gets,
   Kafka over TLS with SCRAM-SHA-512, SCRAM-SHA-256, PLAIN and client certificates, `ssl.enabled.protocols`,
   `ssl.protocol` and `ssl.cipher.suites` of the Kafka clients, including combinations that leave nothing to
-  negotiate, wrong password, denied topics and groups, SIGTERM with a request in progress, and the exit codes
+  negotiate, wrong password, denied topics and groups (also commits before the first poll, after records were read
+  from a given position, and while closing), SIGTERM with a request in progress, and the exit codes
   after SIGTERM, SIGINT and SIGHUP (those of the JVM: 143, 130, 129) and after a failed start.
   OAUTHBEARER against Keycloak with the Strimzi OAuth library: client secret over HTTP and HTTPS, password grant,
   scope and audience, refresh token, fixed access token, client assertion, and a wrong secret; and with the Kafka

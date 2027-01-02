@@ -25,6 +25,9 @@ use crate::records::{self, Format};
 
 pub type Partition = (String, i32);
 
+/// Most time that closing a consumer waits for the group's coordinator, as `KafkaConsumer.close()`.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Most memory reserved for a response before its records are known.
 const MAX_RESERVED: usize = 1024 * 1024;
 
@@ -64,6 +67,8 @@ struct Shared {
     group: String,
     refusal: Refusal,
     group_denied: AtomicBool,
+    /// The group's coordinator answered, so that commits do not wait for it.
+    coordinator_known: AtomicBool,
 }
 
 type Client = BaseConsumer<Context>;
@@ -91,6 +96,8 @@ impl ConsumerContext for Context {
         let partitions = partitions_of(tpl);
         let result = if event == RDKafkaRespErr::RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS {
             tracing::info!("Partitions assigned {partitions:?}");
+            self.0.coordinator_known.store(true, Ordering::Relaxed);
+            self.0.group_denied.store(false, Ordering::Relaxed);
             let wanted = partitions.iter().map(|p| (p.clone(), Position::Initial)).collect();
             match self.0.resolve(client, &wanted, self.0.timeout) {
                 Ok(offsets) => {
@@ -429,6 +436,7 @@ impl Consumer {
             group: get("group.id").unwrap_or_default().to_owned(),
             refusal: Refusal::measured(measured),
             group_denied: AtomicBool::new(false),
+            coordinator_known: AtomicBool::new(false),
         });
         let client =
             config.create_with_context(Context(shared.clone())).map_err(|e: KafkaError| (422, e.to_string()))?;
@@ -609,6 +617,10 @@ impl Consumer {
         }
         match failure {
             Some(message) => Err((406, message)),
+            // librdkafka reports that the group is denied once, the Java client at every poll.
+            None if count == 0 && !self.manual && self.shared.group_denied.load(Ordering::Relaxed) => {
+                Err(internal(self.shared.refused().unwrap_or_default()))
+            }
             None => {
                 out.push(b']');
                 if count > 0 {
@@ -631,6 +643,8 @@ impl Consumer {
                 topics.dedup();
                 Some(topics_denied(&topics))
             }
+            // Partitions assigned by hand are read without the group.
+            Code::GroupAuthorizationFailed if self.manual => None,
             Code::GroupAuthorizationFailed | Code::Authentication | Code::SaslAuthenticationFailed | Code::SSL => {
                 self.shared.refused()
             }
@@ -682,7 +696,12 @@ impl Consumer {
         }
         let offsets = match self.shared.resolve(&self.client, &pending, timeout.max(Duration::from_secs(1))) {
             Ok(offsets) => {
-                self.shared.accepted();
+                // Only committed offsets are asked from the group.
+                if pending.values().any(|p| *p == Position::Initial) {
+                    self.shared.accepted();
+                } else {
+                    self.shared.refusal.clear();
+                }
                 offsets
             }
             Err(e @ ResolveError::NoOffset(_)) => return Err(internal(e.message())),
@@ -773,6 +792,53 @@ impl Consumer {
         self.shared.refused()
     }
 
+    /// Waits until the group's coordinator answers. librdkafka holds a commit back for as long as the session timeout
+    /// while it knows no coordinator, also when the brokers refuse to name one. Returns whether it
+    /// answered in time, or the message of a refusal.
+    fn reach_coordinator(&self, offsets: &TopicPartitionList, deadline: Instant) -> Result<bool, String> {
+        // librdkafka reports a refusal once and asks again every 500 ms: one seen before may be over by now.
+        let mut slice = Duration::from_millis(if self.shared.refused().is_some() { 1000 } else { 50 });
+        while !self.shared.coordinator_known.load(Ordering::Relaxed) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(false);
+            }
+            let answer = self.client.committed_offsets(offsets.clone(), slice.min(left));
+            let waiting = answer.err().and_then(|e| e.rdkafka_error_code()).is_some_and(|code| {
+                matches!(
+                    code,
+                    Code::OperationTimedOut
+                        | Code::BrokerTransportFailure
+                        | Code::AllBrokersDown
+                        | Code::WaitingForCoordinator
+                )
+            });
+            if !waiting {
+                self.shared.coordinator_known.store(true, Ordering::Relaxed);
+            } else {
+                self.serve_events();
+                if let Some(message) = self.shared.refused() {
+                    return Err(message);
+                }
+            }
+            slice = (slice * 2).min(Duration::from_secs(1));
+        }
+        Ok(true)
+    }
+
+    /// Serves the events waiting behind records already fetched. Those records are read again by the next poll.
+    fn serve_events(&self) {
+        while let Some(event) = self.client.poll(Duration::ZERO) {
+            let Ok(m) = event else { continue };
+            if let Some(slot) = self.shared.slots().get_mut(&(m.topic().to_owned(), m.partition()))
+                && slot.applied
+            {
+                let position = if let Position::At(o) = slot.position { o } else { m.offset() };
+                *slot = Slot { position: Position::At(position), applied: false };
+            }
+        }
+    }
+
     fn seek_client(&self, p: &Partition, offset: i64) -> Result<(), KafkaError> {
         let deadline = Instant::now() + self.shared.timeout;
         loop {
@@ -834,11 +900,27 @@ impl Consumer {
         }
         let tpl = list(offsets.iter().map(|(p, o)| (p, Offset::Offset(*o)))).map_err(|e| internal(e.to_string()))?;
         let deadline = Instant::now() + self.shared.timeout;
+        let expired = || {
+            let offsets: Vec<String> = offsets
+                .iter()
+                .map(|((t, p), o)| format!("{t}-{p}=OffsetAndMetadata{{offset={o}, leaderEpoch=null, metadata=''}}"))
+                .collect();
+            internal(format!(
+                "org.apache.kafka.common.errors.TimeoutException: Timeout of {}ms expired before successfully \
+                 committing offsets {{{}}}",
+                self.shared.timeout.as_millis(),
+                offsets.join(", ")
+            ))
+        };
         loop {
+            if !self.reach_coordinator(&tpl, deadline).map_err(internal)? {
+                return Err(expired());
+            }
             let Err(e) = self.client.commit(&tpl, CommitMode::Sync) else {
                 self.shared.accepted();
                 return Ok(());
             };
+            self.shared.coordinator_known.store(false, Ordering::Relaxed);
             let code = e.rdkafka_error_code().unwrap_or(Code::Fail);
             let retriable = matches!(
                 code,
@@ -871,18 +953,7 @@ impl Consumer {
                 return Err(internal(message));
             }
             if Instant::now() >= deadline {
-                let offsets: Vec<String> = offsets
-                    .iter()
-                    .map(|((t, p), o)| {
-                        format!("{t}-{p}=OffsetAndMetadata{{offset={o}, leaderEpoch=null, metadata=''}}")
-                    })
-                    .collect();
-                return Err(internal(format!(
-                    "org.apache.kafka.common.errors.TimeoutException: Timeout of {}ms expired before successfully \
-                     committing offsets {{{}}}",
-                    self.shared.timeout.as_millis(),
-                    offsets.join(", ")
-                )));
+                return Err(expired());
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -891,7 +962,16 @@ impl Consumer {
     /// Commits when automatic commits are on and leaves the group.
     pub fn close(self) {
         if self.shared.auto_commit {
-            self.shared.commit_positions(&self.client, None, CommitMode::Sync);
+            let partitions = self.assignment();
+            let deadline = Instant::now() + self.shared.timeout.min(CLOSE_TIMEOUT);
+            let reached = list(partitions.iter().map(|p| (p, Offset::Invalid)))
+                .map_err(|e| e.to_string())
+                .and_then(|tpl| if partitions.is_empty() { Ok(true) } else { self.reach_coordinator(&tpl, deadline) });
+            match reached {
+                Ok(true) => self.shared.commit_positions(&self.client, None, CommitMode::Sync),
+                Ok(false) => tracing::warn!("Automatic offset commit failed: no answer from the group's coordinator"),
+                Err(message) => tracing::warn!("Automatic offset commit failed: {message}"),
+            }
         }
         // Dropping the client closes it; the revocation it triggers must not commit a second time.
         self.shared.slots().clear();
